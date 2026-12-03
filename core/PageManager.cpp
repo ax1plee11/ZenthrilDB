@@ -16,9 +16,12 @@ Page PageManager::allocatePage(PageType type) {
 
 Page PageManager::allocatePage(PageType type, std::string owner) {
   std::lock_guard lock(mutex_);
+  // Serialize this manager's callers before attempting fail-fast file ownership.
+  auto operation = fileManager_.operation();
   if (type != PageType::Table && type != PageType::Index && type != PageType::Overflow) {
     throw std::invalid_argument("PageManager can allocate only user data page types");
   }
+  try {
   const auto beforeHeader = fileManager_.header();
   Page page;
   page.header().pageId = freePageManager_.allocatePageDeferred();
@@ -31,16 +34,21 @@ Page PageManager::allocatePage(PageType type, std::string owner) {
   freePageManager_.completeDeferredAllocation(page.header().pageId);
   dirtyPages_.insert(page.header().pageId);
   return page;
+  } catch (...) { fileManager_.markFailed(); throw; }
 }
 
 void PageManager::freePage(PageId pageId) {
   std::lock_guard lock(mutex_);
+  auto operation = fileManager_.operation();
   if (pageId < kFirstUserPageId) {
     throw std::runtime_error("Reserved pages cannot be freed");
   }
   const auto* entry = metadataManager_.pageDirectory().get(pageId);
   if (entry == nullptr || entry->status != PageStatus::InUse) {
     throw std::invalid_argument("Only an allocated user page can be freed");
+  }
+  if (metadataManager_.tableExists(entry->ownerTable)) {
+    throw std::invalid_argument("Catalog-owned pages must be unlinked or dropped atomically");
   }
   if (fileManager_.readPage(pageId).header().pageType == PageType::Free) {
     throw std::invalid_argument("Page is already free");
@@ -49,22 +57,25 @@ void PageManager::freePage(PageId pageId) {
   freePage.header().pageId = pageId;
   freePage.header().pageType = PageType::Free;
   freePage.header().usedBytes = 0;
+  try {
   freePageManager_.freePageDeferred(pageId);
   metadataManager_.registerPage(makeDirectoryEntry(freePage, {}, PageStatus::Free), {freePage});
   dirtyPages_.erase(pageId);
+  } catch (...) { fileManager_.markFailed(); throw; }
 }
 
 void PageManager::allocatePageAndWrite(Page page, std::string owner, Page updatedPage,
                                       const std::function<void(Page&, PageId)>& linkPage) {
   std::lock_guard lock(mutex_);
+  auto operation = fileManager_.operation();
   const auto* entry = metadataManager_.pageDirectory().get(updatedPage.header().pageId);
   if (entry == nullptr || entry->status != PageStatus::InUse || entry->pageType != updatedPage.header().pageType) {
     throw std::invalid_argument("Page link must belong to an allocated page");
   }
 
   const auto beforeHeader = fileManager_.header();
-  const auto pageId = freePageManager_.allocatePageDeferred();
   try {
+    const auto pageId = freePageManager_.allocatePageDeferred();
     page.header().pageId = pageId;
     linkPage(updatedPage, pageId);
     const auto resultingPageCount = std::max(beforeHeader.totalPages, std::uint64_t{pageId} + 1);
@@ -79,6 +90,7 @@ void PageManager::allocatePageAndWrite(Page page, std::string owner, Page update
 
 void PageManager::freePageAndWrite(PageId pageId, const Page& updatedPage) {
   std::lock_guard lock(mutex_);
+  auto operation = fileManager_.operation();
   if (pageId < kFirstUserPageId || updatedPage.header().pageId == pageId) {
     throw std::invalid_argument("Invalid page ids for atomic unlink/free mutation");
   }
@@ -125,7 +137,7 @@ void PageManager::writePage(const Page& page) {
     throw std::runtime_error("Reserved pages must be managed by their owning subsystem");
   }
   const auto* existing = metadataManager_.pageDirectory().get(page.header().pageId);
-  if (existing == nullptr || existing->status != PageStatus::InUse || page.header().pageType == PageType::Free ||
+  if (existing == nullptr || existing->status != PageStatus::InUse || existing->pageType != page.header().pageType || page.header().pageType == PageType::Free ||
       (page.header().pageType != PageType::Table && page.header().pageType != PageType::Index &&
        page.header().pageType != PageType::Overflow)) {
     throw std::invalid_argument("Page must be allocated and have a user data page type before writing");

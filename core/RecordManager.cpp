@@ -156,8 +156,19 @@ std::vector<std::pair<std::string, std::vector<Byte>>> RecordManager::scan(std::
 
 void RecordManager::validate() {
   std::lock_guard lock(mutex_);
+  std::unordered_set<PageId> reachable;
   for (const auto& name : metadata_.listTables()) {
-    (void)readChain(requireTable(name));
+    const auto table = requireTable(name);
+    if (!reachable.insert(table.rootPageId()).second) throw std::runtime_error("Duplicate table root");
+    for (const auto& page : readChain(table)) {
+      if (!reachable.insert(page.header().pageId).second) throw std::runtime_error("Page belongs to multiple record chains");
+    }
+  }
+  for (const auto& entry : metadata_.pageDirectory().entries()) {
+    if (entry.status == PageStatus::InUse && entry.pageType == PageType::Overflow &&
+        (!metadata_.tableExists(entry.ownerTable) || !reachable.contains(entry.pageId))) {
+      throw std::runtime_error("Allocated record page is not reachable from its owner table");
+    }
   }
 }
 

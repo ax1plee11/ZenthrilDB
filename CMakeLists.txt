@@ -128,6 +128,9 @@ if(ZENTHRILDB_BUILD_TESTS)
     tests/test_wal_installation.cpp
     tests/test_database_lifecycle.cpp
     tests/benchmark_lifecycle.cpp
+    tests/test_metadata_atomicity.cpp
+    tests/test_metadata_crash.cpp
+    tests/test_metadata_integrity.cpp
   )
 
   target_link_libraries(zenthrildb_tests PRIVATE zenthrildb_core)
@@ -151,6 +154,8 @@ if(ZENTHRILDB_BUILD_TESTS)
   add_test(NAME ZenthrilDBLifecycle COMMAND zenthrildb_tests --lifecycle-only)
   set_tests_properties(ZenthrilDBLifecycle PROPERTIES LABELS lifecycle TIMEOUT 300)
   add_test(NAME ZenthrilDBHardening COMMAND zenthrildb_tests --hardening-only)
+  add_test(NAME ZenthrilDBMetadata COMMAND zenthrildb_tests --metadata-only)
+  set_tests_properties(ZenthrilDBMetadata PROPERTIES LABELS metadata TIMEOUT 600)
   set_tests_properties(ZenthrilDBHardening PROPERTIES LABELS "security;hardening" TIMEOUT 120)
 endif()
 
@@ -174,6 +179,7 @@ install(FILES
   docs/STATUS_STAGE_5_WAL_REDUCTION_RU.md
   docs/STATUS_STAGE_6_CRASH_SAFE_WAL_INSTALLATION_RU.md
   docs/STATUS_STAGE_7_DATABASE_LIFECYCLE_WRITER_SAFETY_RU.md
+  docs/STATUS_STAGE_8_METADATA_ATOMICITY_RU.md
   DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs
 )
 install(DIRECTORY docs/architecture docs/roadmap docs/security

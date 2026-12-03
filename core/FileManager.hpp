@@ -52,6 +52,7 @@ public:
   void verifyPhysicalLayout() const;
   void restoreHeaderImage(const std::array<Byte, DatabaseHeader::serializedSize()>& image, bool truncateTail);
   void markFailed() noexcept { failed_ = true; }
+  void ensureUsable() const { std::lock_guard lock(mutex_); ensureOpen(); }
 
   [[nodiscard]] const DatabaseHeader& header() const noexcept { return header_; }
   [[nodiscard]] const std::optional<WalIdentity>& walIdentity() const noexcept { return walIdentity_; }

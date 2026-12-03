@@ -12,11 +12,17 @@
 #include "transaction/TransactionManager.hpp"
 #include "wal/LogManager.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 
 namespace zenthrildb {
+
+struct DatabaseVerificationReport {
+  std::uint64_t pagesChecked;
+  std::uint64_t walRecordsChecked;
+};
 
 // Owns the only supported production manager graph for one opened database.
 class DatabaseRuntime final {
@@ -46,6 +52,8 @@ public:
                          bool requireBaseline = false);
   static void reduceWalTo(const std::filesystem::path& source, const std::filesystem::path& destinationDirectory);
   static void installReduction(const std::filesystem::path& source, const std::filesystem::path& candidate);
+  // Checks a bound database without applying recovery or truncating its WAL.
+  [[nodiscard]] static DatabaseVerificationReport verifyDatabase(const std::filesystem::path& database);
   [[nodiscard]] static SnapshotManifest verifySnapshot(const std::filesystem::path& database,
                                                         bool baselineOnly = false);
 

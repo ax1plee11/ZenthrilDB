@@ -50,7 +50,7 @@ private:
     : fileManager_(fileManager), freePageManager_(freePageManager) {}
   void persistDirectory(std::vector<Page> pages, std::optional<DatabaseHeader> beforeHeader,
                         std::optional<std::uint64_t> resultingPageCount);
-  [[nodiscard]] std::uint64_t nextTableId() const noexcept;
+  [[nodiscard]] std::uint64_t nextTableId() const;
 
   FileManager& fileManager_;
   FreePageManager& freePageManager_;

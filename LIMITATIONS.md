@@ -11,6 +11,8 @@
 
 ## Не подтверждено / не реализовано
 
+- Stage 8 уточняет контракт низкоуровневых APIs: каталогизированные страницы освобождаются через RecordManager/dropTable, table ID/root и тип страницы нельзя менять обычным update/write. После неуспешной storage mutation чтение каталога и дальнейшие операции запрещены до переоткрытия. BufferManager не является transactional write path: для WAL-bound базы dirty cache writes запрещены, устаревший dirty/pinned образ отклоняется. Raw load и ссылки на внутренние структуры — startup/internal API. [Матрица и актуальный статус Stage 8](docs/STATUS_STAGE_8_METADATA_ATOMICITY_RU.md).
+
 - Stage 7 поддерживает single active writer, OS database/WAL ownership, ограниченный lifecycle и явные зависимости WAL/cache. Это не multi-writer, MVCC или автоматическая безопасность произвольного custom manager graph. Старые raw WAL writers и hostile path replacement вне гарантии; BufferPageGuard и Runtime требуют соблюдения C++ object lifetimes. [Stage 7](docs/STATUS_STAGE_7_DATABASE_LIFECYCLE_WRITER_SAFETY_RU.md).
 
 - Установка reduced v3 через `install-wal` выбирает комплект атомарным auxiliary selector, сохраняя source. Одна установка на логическое имя; цепочки и автоматическое переключение на следующее поколение не поддержаны. Старые writers не понимают selector; после установки они запрещены для архивного source. См. [Stage 6](docs/STATUS_STAGE_6_CRASH_SAFE_WAL_INSTALLATION_RU.md).

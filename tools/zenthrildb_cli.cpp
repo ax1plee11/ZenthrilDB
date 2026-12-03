@@ -19,7 +19,7 @@ using zenthrildb::Byte;
 using zenthrildb::DatabaseRuntime;
 
 enum class Command {
-  VerifySnapshot, VerifyBaseline,
+  Verify, VerifySnapshot, VerifyBaseline,
   Checkpoint,
   Create, Check, Backup, Snapshot, ReduceWal, InstallWal, CreateTable, RenameTable, DropTable, ListTables, Put, Get, Erase, Scan,
 };
@@ -31,6 +31,7 @@ struct Invocation {
 };
 
 constexpr Invocation invocations[] = {
+  {"verify", Command::Verify, 1},
   {"verify-snapshot", Command::VerifySnapshot, 1},
   {"verify-baseline", Command::VerifyBaseline, 1},
   {"checkpoint", Command::Checkpoint, 1},
@@ -53,7 +54,7 @@ constexpr Invocation invocations[] = {
 void printUsage(std::ostream& output) {
   output << "ZenthrilDB " ZENTHRILDB_VERSION "\n"
             "Usage: zenthrildb COMMAND DATABASE [ARGUMENTS]\n"
-            "  create | check | checkpoint | list-tables DATABASE\n"
+            "  create | check | verify | checkpoint | list-tables DATABASE\n"
             "  backup | snapshot DATABASE NEW_DIRECTORY\n"
             "  reduce-wal DATABASE NEW_DIRECTORY\n"
             "  install-wal DATABASE CANDIDATE_DATABASE\n"
@@ -135,6 +136,12 @@ int run(std::span<const std::string> args) {
     throw std::invalid_argument("DATABASE must end in .zdb");
   }
   const auto command = invocation->command;
+  if (command == Command::Verify) {
+    const auto report = DatabaseRuntime::verifyDatabase(path);
+    std::cout << "{\"pages_checked\":" << report.pagesChecked
+              << ",\"wal_records_checked\":" << report.walRecordsChecked << "}\n";
+    return 0;
+  }
   if (command == Command::VerifySnapshot || command == Command::VerifyBaseline) {
     const auto manifest = DatabaseRuntime::verifySnapshot(path, command == Command::VerifyBaseline);
     std::cout << "{\"snapshot_lsn\":" << manifest.identity.snapshotLsn
@@ -158,6 +165,7 @@ int run(std::span<const std::string> args) {
   DatabaseRuntime db(path, command == Command::Create);
 
   switch (command) {
+    case Command::Verify:
     case Command::VerifySnapshot:
     case Command::VerifyBaseline:
     case Command::ReduceWal:

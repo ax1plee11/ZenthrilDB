@@ -360,6 +360,28 @@ void DatabaseRuntime::createSnapshot(const std::filesystem::path& sourcePath,
   }
 }
 
+DatabaseVerificationReport DatabaseRuntime::verifyDatabase(const std::filesystem::path& path) {
+  auto lock = std::make_shared<DatabaseFileLock>(path);
+  const auto installation = FileManager::resolveInstallation(path);
+  const auto database = installation ? installation->targetPath : path;
+  std::shared_ptr<DatabaseFileLock> selectedLock;
+  if (installation) selectedLock = std::make_shared<DatabaseFileLock>(database);
+  FileManager files;
+  files.openReadOnly(database);
+  if (!files.walIdentity()) throw std::runtime_error("Read-only verification requires a bound database");
+  if (installation && files.walIdentity() != std::optional{installation->target}) {
+    throw std::runtime_error("Installed database identity mismatch");
+  }
+  LogManager wal(databaseWalPath(database), files.header(), files.walIdentity(), true, selectedLock ? selectedLock : lock);
+  const auto context = wal.prepareRecovery();
+  if (wal.hasPendingTail()) throw std::runtime_error("Read-only verification found an incomplete WAL tail");
+  const auto& records = context.records();
+  const auto last = records.empty() ? LogSequenceNumber{0} : records.back().lsn();
+  (void)RecoveryCoordinator{}.verifyCheckpointState(files, wal, context, last);
+  SnapshotBaseline::validatePages(files, last.value());
+  return {.pagesChecked = files.header().totalPages, .walRecordsChecked = records.size()};
+}
+
 SnapshotManifest DatabaseRuntime::verifySnapshot(const std::filesystem::path& path, bool baselineOnly) {
   if (baselineOnly && !std::filesystem::exists(std::filesystem::symlink_status(walInstallationPath(path)))) {
     return SnapshotBaseline(path).manifest();

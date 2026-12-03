@@ -48,6 +48,10 @@ void test_reduced_recovery_crash(const char*);
 int runSnapshotCrashChild(const char* sourcePath, const char* destinationPath);
 
 int main(int argc, char** argv) {
+  if (argc == 5 && std::string_view(argv[1]) == "--metadata-child") {
+    extern int runMetadataAtomicityChild(const char*, const char*, const char*);
+    return runMetadataAtomicityChild(argv[2], argv[3], argv[4]);
+  }
   if (argc == 3 && std::string_view(argv[1]) == "--lifecycle-benchmark") {
     extern int benchmark_lifecycle(const char*);
     return benchmark_lifecycle(argv[2]);
@@ -86,6 +90,15 @@ int main(int argc, char** argv) {
                                  std::string_view(argv[4]) == "extend");
   }
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "--metadata-only") {
+      extern void test_metadata_atomicity();
+      extern void test_metadata_crash(const char*);
+      extern void test_metadata_integrity();
+      test_metadata_atomicity();
+      test_metadata_integrity();
+      test_metadata_crash(argv[0]);
+      return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--lifecycle-only") {
       extern void test_database_lifecycle(const char*);
       test_database_lifecycle(argv[0]); return 0;

@@ -25,12 +25,15 @@ public:
 private:
   struct CacheEntry {
     Page page;
+    std::array<Byte, kDefaultPageSize> baseImage;
     bool dirty{false};
     std::size_t pinCount{0};
     std::list<PageId>::iterator lruPosition;
   };
 
   void evictIfNeeded();
+  void validateEntry(CacheEntry& entry);
+  void ensureUsable() const;
 
   FileManager& fileManager_;
   std::shared_ptr<DatabaseFileLock> ownership_;
@@ -38,6 +41,7 @@ private:
   mutable std::mutex mutex_;
   std::list<PageId> lru_;
   std::unordered_map<PageId, CacheEntry> cache_;
+  bool failed_{false};
 };
 
 class BufferPageGuard {
