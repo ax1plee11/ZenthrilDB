@@ -21,7 +21,7 @@ using zenthrildb::DatabaseRuntime;
 enum class Command {
   Verify, VerifySnapshot, VerifyBaseline,
   Checkpoint,
-  Create, Check, Backup, Snapshot, ReduceWal, InstallWal, CreateTable, RenameTable, DropTable, ListTables, Put, Get, Erase, Scan,
+  Create, Check, Backup, Snapshot, ReduceWal, InstallWal, CreateTable, RenameTable, DropTable, ListTables, CreateIndex, Put, Get, Erase, Scan, ScanIndex,
 };
 
 struct Invocation {
@@ -49,6 +49,8 @@ constexpr Invocation invocations[] = {
   {"get", Command::Get, 3},
   {"erase", Command::Erase, 3},
   {"scan", Command::Scan, 2},
+  {"create-index", Command::CreateIndex, 2},
+  {"scan-index", Command::ScanIndex, 2},
 };
 
 void printUsage(std::ostream& output) {
@@ -61,6 +63,7 @@ void printUsage(std::ostream& output) {
             "  snapshot DATABASE NEW_DIRECTORY --require-baseline\n"
             "  verify-snapshot | verify-baseline DATABASE\n"
             "  create-table | drop-table | scan DATABASE TABLE\n"
+            "  create-index | scan-index DATABASE TABLE\n"
             "  rename-table DATABASE TABLE NEW_NAME\n"
             "  put DATABASE TABLE KEY HEX_VALUE\n"
             "  get | erase DATABASE TABLE KEY\n"
@@ -195,6 +198,9 @@ int run(std::span<const std::string> args) {
     case Command::CreateTable:
       (void)db.createTable(args[2]);
       return 0;
+    case Command::CreateIndex:
+      (void)db.records().enableIndex(args[2]);
+      return 0;
     case Command::RenameTable:
       return db.renameTable(args[2], args[3]) ? 0 : notFound("table");
     case Command::DropTable:
@@ -214,11 +220,16 @@ int run(std::span<const std::string> args) {
     case Command::Erase:
       return db.records().erase(args[2], args[3]) ? 0 : notFound("key");
     case Command::Scan:
-      for (const auto& [key, stored] : db.records().scan(args[2])) {
+    case Command::ScanIndex: {
+      const auto rows = command == Command::ScanIndex
+        ? db.records().rangeIndexed(args[2], std::nullopt, std::nullopt, 1000)
+        : db.records().scan(args[2]);
+      for (const auto& [key, stored] : rows) {
         std::cout << "{\"key_hex\":\"" << encodeHex(key) << "\",\"value_hex\":\""
                   << encodeHex(stored) << "\"}\n";
       }
       return 0;
+    }
   }
   throw std::logic_error("Unknown command");
 }

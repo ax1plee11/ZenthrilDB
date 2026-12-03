@@ -1,7 +1,9 @@
 #include "core/PageManager.hpp"
+#include "storage/StorageLimits.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <stdexcept>
 #include <utility>
 
@@ -118,6 +120,78 @@ void PageManager::freePageAndWrite(PageId pageId, const Page& updatedPage) {
   }
   dirtyPages_.erase(pageId);
   dirtyPages_.insert(updatedPage.header().pageId);
+}
+
+void PageManager::mutateOwnedPages(const std::string& owner, const std::function<void(OwnedMutation&)>& plan) {
+  std::lock_guard lock(mutex_);
+  auto operation = fileManager_.operation();
+  if (!metadataManager_.tableExists(owner)) throw std::invalid_argument("Storage mutation requires a table owner");
+  const auto before = fileManager_.header();
+  auto finalCount = before.totalPages;
+  std::map<PageId, PageType> allocated;
+  const auto owned = [&](PageId id, PageType type) {
+    const auto* entry = metadataManager_.pageDirectory().get(id);
+    return entry && entry->ownerTable == owner && entry->status == PageStatus::InUse && entry->pageType == type;
+  };
+  OwnedMutation m{
+    .read = [&](PageId id, PageType type) {
+      if (!owned(id, type)) throw std::runtime_error("Storage mutation tried to read an unowned page");
+      auto p = fileManager_.readPage(id);
+      if (p.header().pageId != id || p.header().pageType != type) throw std::runtime_error("Owned page header disagrees with directory");
+      return p;
+    },
+    .allocate = [&](PageType type) {
+      if (type != PageType::Index && type != PageType::Overflow) throw std::invalid_argument("Invalid indexed table allocation kind");
+      const auto id = freePageManager_.allocatePageDeferred();
+      if (id >= kMaxDatabasePages || !allocated.emplace(id, type).second) throw std::length_error("Indexed table allocation exceeds database bounds");
+      finalCount = std::max(finalCount, std::uint64_t{id} + 1);
+      return id;
+    },
+    .writes = {}, .frees = {},
+  };
+  try {
+    plan(m);
+    std::unordered_set<PageId> ids;
+    std::vector<PageDirectoryEntry> entries;
+    std::size_t writtenNew = 0;
+    for (const auto& page : m.writes) {
+      const auto id = page.header().pageId;
+      const auto type = page.header().pageType;
+      if (!ids.insert(id).second) throw std::logic_error("Duplicate page in indexed table mutation");
+      if (const auto it = allocated.find(id); it != allocated.end()) {
+        if (type != it->second) throw std::logic_error("Indexed table allocation type mismatch");
+        entries.push_back(makeDirectoryEntry(page, owner, PageStatus::InUse));
+        ++writtenNew;
+      } else if (!owned(id, type)) {
+        throw std::logic_error("Indexed table mutation tried to overwrite an unowned page");
+      }
+    }
+    if (writtenNew != allocated.size()) throw std::logic_error("Indexed table mutation left unpublished allocation");
+    freePageManager_.checkFreeListCapacity(m.frees.size());
+    for (const auto id : m.frees) {
+      if (!ids.insert(id).second || allocated.contains(id) ||
+          (!owned(id, PageType::Index) && !owned(id, PageType::Overflow))) {
+        throw std::logic_error("Indexed table mutation tried to release an invalid page");
+      }
+      freePageManager_.freePageDeferred(id);
+      Page empty;
+      empty.header().pageId = id;
+      empty.header().pageType = PageType::Free;
+      entries.push_back(makeDirectoryEntry(empty, {}, PageStatus::Free));
+      m.writes.push_back(std::move(empty));
+    }
+    if (m.writes.empty()) return;
+    metadataManager_.registerPages(std::move(entries), std::move(m.writes), before, finalCount);
+    for (const auto& [id, type] : allocated) {
+      (void)type;
+      freePageManager_.completeDeferredAllocation(id);
+    }
+    for (const auto id : ids) dirtyPages_.insert(id);
+    for (const auto id : m.frees) dirtyPages_.erase(id);
+  } catch (...) {
+    fileManager_.markFailed();
+    throw;
+  }
 }
 
 Page PageManager::readPage(PageId pageId) {

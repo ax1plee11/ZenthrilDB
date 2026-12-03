@@ -30,6 +30,13 @@ public:
 
 private:
   friend class RecordManager;
+  struct OwnedMutation {
+    std::function<Page(PageId, PageType)> read;
+    std::function<PageId(PageType)> allocate;
+    std::vector<Page> writes;
+    std::vector<PageId> frees;
+  };
+  void mutateOwnedPages(const std::string& owner, const std::function<void(OwnedMutation&)>& plan);
   void freePageAndWrite(PageId pageId, const Page& updatedPage);
   void allocatePageAndWrite(Page page, std::string owner, Page updatedPage,
                             const std::function<void(Page&, PageId)>& linkPage);

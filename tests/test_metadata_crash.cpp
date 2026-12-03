@@ -40,6 +40,8 @@ void perform(DatabaseRuntime& db, const std::string& action) {
   else if (action == "free") { if (!db.records().erase("victim", "b")) throw std::runtime_error("Missing victim"); }
   else if (action == "drop") { if (!db.dropTable("victim")) throw std::runtime_error("Missing victim table"); }
   else if (action == "rename") { if (!db.renameTable("victim", "renamed")) throw std::runtime_error("Missing renamed table"); }
+  else if (action == "index-put") db.records().put("tree", "k00015", value);
+  else if (action == "index-erase") { if (!db.records().erase("tree", "k00002")) throw std::runtime_error("Missing indexed record"); }
   else throw std::invalid_argument("Unknown metadata mutation");
 }
 int child(const char* executable, const std::filesystem::path& db, const std::string& action,
@@ -102,6 +104,11 @@ struct Phase { IoFaultPoint point; std::size_t occurrence; const char* name; };
 std::string encode(const Phase& phase) {
   return std::to_string(static_cast<unsigned>(phase.point)) + ":" + std::to_string(phase.occurrence);
 }
+}
+
+int launchIndexedFaultChild(const char* executable, const std::filesystem::path& path,
+                            const char* action, IoFaultPoint phase) {
+  return child(executable, path, action, encode({phase, 1, "indexed mutation"}));
 }
 
 int runMetadataAtomicityChild(const char* path, const char* actionArg, const char* phaseArg) {

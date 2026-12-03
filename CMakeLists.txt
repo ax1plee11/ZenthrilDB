@@ -26,6 +26,8 @@ add_library(zenthrildb_core
   storage/WalInstallation.cpp
   core/DatabaseRuntime.hpp
   core/RecordManager.cpp
+  core/BPlusTree.cpp
+  core/RecordIndex.cpp
   core/RecordManager.hpp
   storage/IoFaultInjector.cpp
   storage/IoFaultInjector.hpp
@@ -131,6 +133,7 @@ if(ZENTHRILDB_BUILD_TESTS)
     tests/test_metadata_atomicity.cpp
     tests/test_metadata_crash.cpp
     tests/test_metadata_integrity.cpp
+    tests/test_bptree.cpp
   )
 
   target_link_libraries(zenthrildb_tests PRIVATE zenthrildb_core)
@@ -155,6 +158,8 @@ if(ZENTHRILDB_BUILD_TESTS)
   set_tests_properties(ZenthrilDBLifecycle PROPERTIES LABELS lifecycle TIMEOUT 300)
   add_test(NAME ZenthrilDBHardening COMMAND zenthrildb_tests --hardening-only)
   add_test(NAME ZenthrilDBMetadata COMMAND zenthrildb_tests --metadata-only)
+  add_test(NAME ZenthrilDBBPlusTree COMMAND zenthrildb_tests --bptree-only)
+  set_tests_properties(ZenthrilDBBPlusTree PROPERTIES LABELS index TIMEOUT 420)
   set_tests_properties(ZenthrilDBMetadata PROPERTIES LABELS metadata TIMEOUT 600)
   set_tests_properties(ZenthrilDBHardening PROPERTIES LABELS "security;hardening" TIMEOUT 120)
 endif()

@@ -64,11 +64,12 @@ bool MetadataManager::deleteTable(const std::string& name) {
 
   const auto rootPageId = table->rootPageId();
   const auto directoryEntries = pageDirectory_.entries();
-  const auto ownsOverflow = [&](const PageDirectoryEntry& entry) {
-    return entry.ownerTable == name && entry.status == PageStatus::InUse && entry.pageType == PageType::Overflow;
+  const auto ownsDataPage = [&](const PageDirectoryEntry& entry) {
+    return entry.ownerTable == name && entry.status == PageStatus::InUse &&
+      (entry.pageType == PageType::Overflow || entry.pageType == PageType::Index);
   };
   freePageManager_.checkFreeListCapacity(1 + static_cast<std::size_t>(std::count_if(
-    directoryEntries.begin(), directoryEntries.end(), ownsOverflow)));
+    directoryEntries.begin(), directoryEntries.end(), ownsDataPage)));
   std::vector<Page> freedPages;
   try {
   Page freeRoot;
@@ -85,7 +86,7 @@ bool MetadataManager::deleteTable(const std::string& name) {
   freedPages.push_back(freeRoot);
 
   for (const auto& entry : directoryEntries) {
-    if (!ownsOverflow(entry)) continue;
+    if (!ownsDataPage(entry)) continue;
     freePageManager_.freePageDeferred(entry.pageId);
     Page freePage;
     freePage.header().pageId = entry.pageId;

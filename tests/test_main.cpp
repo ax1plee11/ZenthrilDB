@@ -90,6 +90,11 @@ int main(int argc, char** argv) {
                                  std::string_view(argv[4]) == "extend");
   }
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "--bptree-only") {
+      extern void test_bptree(const char*);
+      test_bptree(argv[0]);
+      return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--metadata-only") {
       extern void test_metadata_atomicity();
       extern void test_metadata_crash(const char*);
