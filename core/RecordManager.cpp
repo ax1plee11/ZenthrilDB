@@ -63,6 +63,7 @@ void RecordManager::put(std::string_view tableName, std::string_view key, std::s
   const auto table = requireTable(tableName);
   auto root = pages_.readPage(table.rootPageId());
   initializeRoot(root);
+  if (isIndexedRoot(root)) { putIndexed(table, std::move(root), key, value); return; }
 
   if (auto existing = find(table, key)) {
     auto payload = existing->page.payload();
@@ -102,6 +103,8 @@ void RecordManager::put(std::string_view tableName, std::string_view key, std::s
 std::optional<std::vector<Byte>> RecordManager::get(std::string_view tableName, std::string_view key) {
   std::lock_guard lock(mutex_);
   const auto table = requireTable(tableName);
+  const auto root = pages_.readPage(table.rootPageId());
+  if (isIndexedRoot(root)) return getIndexed(table, root, key);
   auto located = find(table, key);
   if (!located) return std::nullopt;
   const auto payload = located->page.payload();
@@ -113,6 +116,8 @@ std::optional<std::vector<Byte>> RecordManager::get(std::string_view tableName, 
 bool RecordManager::erase(std::string_view tableName, std::string_view key) {
   std::lock_guard lock(mutex_);
   const auto table = requireTable(tableName);
+  auto root = pages_.readPage(table.rootPageId());
+  if (isIndexedRoot(root)) return eraseIndexed(table, std::move(root), key);
   auto chain = readChain(table);
   for (std::size_t i = 0; i < chain.size(); ++i) {
     auto payload = chain[i].payload();
@@ -156,8 +161,31 @@ std::vector<std::pair<std::string, std::vector<Byte>>> RecordManager::scan(std::
 
 void RecordManager::validate() {
   std::lock_guard lock(mutex_);
+  std::unordered_set<PageId> reachable;
+  std::unordered_set<PageId> indexedPages;
+  std::unordered_set<std::string> indexedOwners;
   for (const auto& name : metadata_.listTables()) {
-    (void)readChain(requireTable(name));
+    const auto table = requireTable(name);
+    if (!reachable.insert(table.rootPageId()).second) throw std::runtime_error("Duplicate table root");
+    const auto heap = readChain(table);
+    for (const auto& page : heap) {
+      if (!reachable.insert(page.header().pageId).second) throw std::runtime_error("Page belongs to multiple record chains");
+    }
+    const auto root = pages_.readPage(table.rootPageId());
+    if (isIndexedRoot(root)) {
+      indexedOwners.insert(name);
+      validateIndex(table, root, heap, indexedPages);
+    }
+  }
+  for (const auto& entry : metadata_.pageDirectory().entries()) {
+    if (entry.status == PageStatus::InUse && entry.pageType == PageType::Overflow &&
+        (!metadata_.tableExists(entry.ownerTable) || !reachable.contains(entry.pageId))) {
+      throw std::runtime_error("Allocated record page is not reachable from its owner table");
+    }
+    if (entry.status == PageStatus::InUse && entry.pageType == PageType::Index &&
+        indexedOwners.contains(entry.ownerTable) && !indexedPages.contains(entry.pageId)) {
+      throw std::runtime_error("Allocated index page is not reachable from its owner table");
+    }
   }
 }
 
@@ -178,10 +206,7 @@ std::vector<Page> RecordManager::readChain(const TableMetadata& table) {
   auto root = pages_.readPage(table.rootPageId());
   if (root.header().pageType != PageType::Table) throw std::runtime_error("Table root page has an invalid type");
   if (root.header().usedBytes == 0) return {};
-  if (root.header().usedBytes < kRootHeaderSize ||
-      readAt<std::uint32_t>(root.payload(), 0) != kRootMagic) {
-    throw std::runtime_error("Unsupported or corrupt record table root format");
-  }
+  initializeRoot(root);
   std::vector<Page> pages;
   std::unordered_set<PageId> visited;
   std::unordered_set<std::string> liveKeys;
@@ -232,7 +257,7 @@ TableMetadata RecordManager::requireTable(std::string_view tableName) const {
 }
 
 void RecordManager::initializeRoot(Page& root) const {
-  if (root.header().usedBytes == 0) return;
+  if (root.header().usedBytes == 0 || isIndexedRoot(root)) return;
   if (root.header().usedBytes < kRootHeaderSize ||
       readAt<std::uint32_t>(root.payload(), 0) != kRootMagic) {
     throw std::runtime_error("Unsupported or corrupt record table root format");

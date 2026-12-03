@@ -11,6 +11,8 @@
 
 ## Не подтверждено / не реализовано
 
+- Stage 8 уточняет контракт низкоуровневых APIs: каталогизированные страницы освобождаются через RecordManager/dropTable, table ID/root и тип страницы нельзя менять обычным update/write. После неуспешной storage mutation чтение каталога и дальнейшие операции запрещены до переоткрытия. BufferManager не является transactional write path: для WAL-bound базы dirty cache writes запрещены, устаревший dirty/pinned образ отклоняется. Raw load и ссылки на внутренние структуры — startup/internal API. [Матрица и актуальный статус Stage 8](docs/STATUS_STAGE_8_METADATA_ATOMICITY_RU.md).
+
 - Stage 7 поддерживает single active writer, OS database/WAL ownership, ограниченный lifecycle и явные зависимости WAL/cache. Это не multi-writer, MVCC или автоматическая безопасность произвольного custom manager graph. Старые raw WAL writers и hostile path replacement вне гарантии; BufferPageGuard и Runtime требуют соблюдения C++ object lifetimes. [Stage 7](docs/STATUS_STAGE_7_DATABASE_LIFECYCLE_WRITER_SAFETY_RU.md).
 
 - Установка reduced v3 через `install-wal` выбирает комплект атомарным auxiliary selector, сохраняя source. Одна установка на логическое имя; цепочки и автоматическое переключение на следующее поколение не поддержаны. Старые writers не понимают selector; после установки они запрещены для архивного source. См. [Stage 6](docs/STATUS_STAGE_6_CRASH_SAFE_WAL_INSTALLATION_RU.md).
@@ -28,6 +30,7 @@
 - Интеграция LockManager с TransactionManager и транзакционная изоляция. Межпроцессный database lock добавлен отдельно.
 - В предварительной версии доступен KV API и CLI. Одна запись занимает одну страницу. Каталог страниц расширяется блоками по 92 записи. Free-list остаётся одностраничным и вмещает 2 039 свободных страниц. Удаление, которое превысило бы этот предел, отклоняется до записи.
 - Старые базы открываются с исходным каталогом. После первого расширения каталог получает формат v2. Для возврата к предыдущей версии бинарника нужна копия базы и WAL, сделанная до расширения.
-- B+Tree, MVCC, SQL, шифрование на диске и IPC остаются за пределами текущей версии.
+- B+Tree ограничен одним явно включаемым индексом на пустую таблицу, одним писателем и ключами до 255 байт. Старый бинарник не следует открывать на базе с индексированным корнем RBT2. [Контракт Stage 9](docs/roadmap/STAGE_9_BPTREE_RU.md).
+- MVCC, SQL, шифрование на диске и IPC остаются за пределами текущей версии.
 
 До закрытия этих пунктов нельзя подключать ZenthrilDB к журналам приложения или объявлять её production storage. Оценка IPC-прототипа — отложена.

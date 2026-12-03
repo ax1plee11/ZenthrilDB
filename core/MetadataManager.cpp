@@ -1,4 +1,5 @@
 #include "core/MetadataManager.hpp"
+#include "core/RecordManager.hpp"
 #include "storage/BinaryFormat.hpp"
 #include "storage/BinaryIO.hpp"
 
@@ -17,7 +18,9 @@ MetadataManager::MetadataManager(FileManager& fileManager, FreePageManager& free
   : fileManager_(fileManager), freePageManager_(freePageManager), mutationCoordinator_(&mutationCoordinator) {}
 
 TableMetadata MetadataManager::createTable(const std::string& name) {
+  auto operation = fileManager_.operation();
   std::lock_guard lock(mutex_);
+  if (name.empty()) throw std::invalid_argument("Table name cannot be empty");
   if (databaseMetadata_.tableExists(name)) {
     throw std::runtime_error("Table already exists");
   }
@@ -28,6 +31,7 @@ TableMetadata MetadataManager::createTable(const std::string& name) {
   }
   TableMetadata table(nextTableId(), name, 0);
 
+  try {
   const auto beforeHeader = fileManager_.header();
   const auto rootPageId = freePageManager_.allocatePageDeferred();
   const auto resultingPageCount = std::max<std::uint64_t>(beforeHeader.totalPages,
@@ -48,9 +52,11 @@ TableMetadata MetadataManager::createTable(const std::string& name) {
   saveMetadata({rootPage}, beforeHeader, resultingPageCount);
   freePageManager_.completeDeferredAllocation(rootPageId);
   return table;
+  } catch (...) { fileManager_.markFailed(); throw; }
 }
 
 bool MetadataManager::deleteTable(const std::string& name) {
+  auto operation = fileManager_.operation();
   std::lock_guard lock(mutex_);
   const auto* table = databaseMetadata_.getTable(name);
   if (table == nullptr) {
@@ -58,13 +64,16 @@ bool MetadataManager::deleteTable(const std::string& name) {
   }
 
   const auto rootPageId = table->rootPageId();
+  const auto indexed = RecordManager::isIndexedRoot(fileManager_.readPage(rootPageId));
   const auto directoryEntries = pageDirectory_.entries();
-  const auto ownsOverflow = [&](const PageDirectoryEntry& entry) {
-    return entry.ownerTable == name && entry.status == PageStatus::InUse && entry.pageType == PageType::Overflow;
+  const auto ownsDataPage = [&](const PageDirectoryEntry& entry) {
+    return entry.ownerTable == name && entry.status == PageStatus::InUse &&
+      (entry.pageType == PageType::Overflow || (indexed && entry.pageType == PageType::Index));
   };
   freePageManager_.checkFreeListCapacity(1 + static_cast<std::size_t>(std::count_if(
-    directoryEntries.begin(), directoryEntries.end(), ownsOverflow)));
+    directoryEntries.begin(), directoryEntries.end(), ownsDataPage)));
   std::vector<Page> freedPages;
+  try {
   Page freeRoot;
   freeRoot.header().pageId = rootPageId;
   freeRoot.header().pageType = PageType::Free;
@@ -79,7 +88,7 @@ bool MetadataManager::deleteTable(const std::string& name) {
   freedPages.push_back(freeRoot);
 
   for (const auto& entry : directoryEntries) {
-    if (!ownsOverflow(entry)) continue;
+    if (!ownsDataPage(entry)) continue;
     freePageManager_.freePageDeferred(entry.pageId);
     Page freePage;
     freePage.header().pageId = entry.pageId;
@@ -96,14 +105,31 @@ bool MetadataManager::deleteTable(const std::string& name) {
   const auto removed = databaseMetadata_.deleteTable(name);
   saveMetadata(std::move(freedPages));
   return removed;
+  } catch (...) { fileManager_.markFailed(); throw; }
 }
 
 bool MetadataManager::renameTable(const std::string& currentName, const std::string& newName) {
+  auto operation = fileManager_.operation();
   std::lock_guard lock(mutex_);
   const auto* existing = databaseMetadata_.getTable(currentName);
   if (existing == nullptr) {
     return false;
   }
+  if (newName.empty()) throw std::invalid_argument("Table name cannot be empty");
+  if (databaseMetadata_.tableExists(newName)) throw std::invalid_argument("Table already exists");
+  // Validate allocation/length before modifying any catalog entry.
+  auto validated = *existing;
+  validated.rename(newName);
+  if (RecordManager::isIndexedRoot(fileManager_.readPage(existing->rootPageId()))) {
+    const auto entries = pageDirectory_.entries();
+    if (std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+          return entry.status == PageStatus::InUse && entry.pageType == PageType::Index &&
+                 entry.ownerTable == newName;
+        })) {
+      throw std::invalid_argument("Destination table name already owns legacy index pages");
+    }
+  }
+  try {
   const auto renamed = databaseMetadata_.renameTable(currentName, newName);
   if (!renamed) {
     return false;
@@ -116,13 +142,20 @@ bool MetadataManager::renameTable(const std::string& currentName, const std::str
   }
   saveMetadata();
   return true;
+  } catch (...) { fileManager_.markFailed(); throw; }
 }
 
 void MetadataManager::updateMetadata(const TableMetadata& table) {
+  auto operation = fileManager_.operation();
   std::lock_guard lock(mutex_);
   if (!databaseMetadata_.tableExists(table.name())) {
     throw std::runtime_error("Cannot update missing table metadata");
   }
+  const auto* previous = databaseMetadata_.getTable(table.name());
+  if (previous->tableId() != table.tableId() || previous->rootPageId() != table.rootPageId()) {
+    throw std::invalid_argument("Metadata update cannot change table identity or root");
+  }
+  try {
   databaseMetadata_.upsertTable(table);
   if (const auto* entry = pageDirectory_.get(table.rootPageId())) {
     auto updatedEntry = *entry;
@@ -131,6 +164,7 @@ void MetadataManager::updateMetadata(const TableMetadata& table) {
     pageDirectory_.registerPage(updatedEntry);
   }
   saveMetadata();
+  } catch (...) { fileManager_.markFailed(); throw; }
 }
 
 void MetadataManager::registerPage(const PageDirectoryEntry& entry, std::vector<Page> additionalPages,
@@ -142,6 +176,7 @@ void MetadataManager::registerPage(const PageDirectoryEntry& entry, std::vector<
 void MetadataManager::registerPages(std::vector<PageDirectoryEntry> entries, std::vector<Page> additionalPages,
                                     std::optional<DatabaseHeader> beforeHeader,
                                     std::optional<std::uint64_t> resultingPageCount) {
+  auto operation = fileManager_.operation();
   std::lock_guard lock(mutex_);
   std::unordered_set<PageId> uniqueIds;
   for (const auto& entry : entries) {
@@ -171,6 +206,7 @@ void MetadataManager::registerPages(std::vector<PageDirectoryEntry> entries, std
 }
 
 void MetadataManager::unregisterPage(PageId pageId, std::vector<Page> additionalPages) {
+  auto operation = fileManager_.operation();
   std::lock_guard lock(mutex_);
   const auto previous = pageDirectory_.get(pageId)
     ? std::optional<PageDirectoryEntry>(*pageDirectory_.get(pageId)) : std::nullopt;
@@ -185,6 +221,7 @@ void MetadataManager::unregisterPage(PageId pageId, std::vector<Page> additional
 
 std::optional<TableMetadata> MetadataManager::getTable(const std::string& name) const {
   std::lock_guard lock(mutex_);
+  fileManager_.ensureUsable();
   if (const auto* table = databaseMetadata_.getTable(name)) {
     return *table;
   }
@@ -193,17 +230,20 @@ std::optional<TableMetadata> MetadataManager::getTable(const std::string& name) 
 
 bool MetadataManager::tableExists(const std::string& name) const {
   std::lock_guard lock(mutex_);
+  fileManager_.ensureUsable();
   return databaseMetadata_.tableExists(name);
 }
 
 std::vector<std::string> MetadataManager::listTables() const {
   std::lock_guard lock(mutex_);
+  fileManager_.ensureUsable();
   return databaseMetadata_.listTables();
 }
 
 void MetadataManager::saveMetadata(std::vector<Page> additionalPages,
                                    std::optional<DatabaseHeader> beforeHeader,
                                    std::optional<std::uint64_t> resultingPageCount) {
+  auto operation = fileManager_.operation();
   const auto databasePayload = databaseMetadata_.serialize();
   Page metadataPage;
   metadataPage.header().pageId = kDatabaseMetadataPageId;
@@ -324,9 +364,10 @@ void MetadataManager::loadMetadata() {
   directoryContinuations_.swap(continuations);
 }
 
-std::uint64_t MetadataManager::nextTableId() const noexcept {
+std::uint64_t MetadataManager::nextTableId() const {
   std::uint64_t nextId = 1;
   for (const auto& table : databaseMetadata_.tables()) {
+    if (table.tableId() == std::numeric_limits<std::uint64_t>::max()) throw std::overflow_error("Table id space exhausted");
     nextId = std::max(nextId, table.tableId() + 1);
   }
   return nextId;

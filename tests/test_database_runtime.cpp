@@ -60,6 +60,53 @@ void test_snapshot_backup() {
   std::filesystem::remove(directory);
 }
 
+void test_read_only_verification() {
+  const auto path = std::filesystem::temp_directory_path() /
+    ("zenthrildb_verify_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".zdb");
+  const auto wal = databaseWalPath(path);
+  const std::vector<Byte> value{1, 3, 5};
+  {
+    DatabaseRuntime runtime(path, true);
+    (void)runtime.createTable("records");
+    runtime.records().put("records", "key", value);
+  }
+  const auto readBytes = [](const auto& filePath) {
+    std::ifstream file(filePath, std::ios::binary);
+    if (!file) throw std::runtime_error("Failed to read verification test file");
+    return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+  };
+  const auto dataBefore = readBytes(path);
+  const auto walBefore = readBytes(wal);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const auto report = DatabaseRuntime::verifyDatabase(path);
+    assert(report.pagesChecked == kFirstUserPageId + 2);
+    assert(report.walRecordsChecked > 0);
+    assert(readBytes(path) == dataBefore && readBytes(wal) == walBefore);
+  }
+  {
+    // Simulate a partial final WAL write in a temporary test database.
+    std::ofstream tail(wal, std::ios::binary | std::ios::app);
+    tail.put(char{0});
+    tail.close();
+    if (!tail) throw std::runtime_error("Failed to write verification test tail");
+  }
+  const auto incompleteWal = readBytes(wal);
+  bool rejected = false;
+  try { (void)DatabaseRuntime::verifyDatabase(path); }
+  catch (const std::runtime_error& error) {
+    rejected = std::string_view(error.what()).find("incomplete WAL tail") != std::string_view::npos;
+  }
+  assert(rejected);
+  assert(readBytes(path) == dataBefore && readBytes(wal) == incompleteWal);
+  {
+    DatabaseRuntime recovered(path);
+    assert(recovered.records().get("records", "key") == value);
+  }
+  assert(readBytes(wal) == walBefore);
+  assert(DatabaseRuntime::verifyDatabase(path).walRecordsChecked > 0);
+  removeTestDatabaseArtifacts(path);
+}
+
 void test_directory_growth() {
   const auto path = std::filesystem::temp_directory_path() /
     ("zenthrildb_directory_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".zdb");
@@ -236,5 +283,6 @@ void test_database_runtime() {
   std::filesystem::remove(backupDirectory);
   removeTestDatabaseArtifacts(path);
   test_snapshot_backup();
+  test_read_only_verification();
   test_directory_growth();
 }

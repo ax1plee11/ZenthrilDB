@@ -7,7 +7,8 @@ void FreePageList::add(PageId pageId) {
     return;
   }
   freePages_.push_back(pageId);
-  freePageSet_.insert(pageId);
+  try { freePageSet_.insert(pageId); }
+  catch (...) { freePages_.pop_back(); throw; }
 }
 
 bool FreePageList::contains(PageId pageId) const {

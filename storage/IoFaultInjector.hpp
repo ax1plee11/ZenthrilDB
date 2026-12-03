@@ -63,12 +63,20 @@ enum class IoFaultPoint {
   OwnershipAcquired,
   OwnershipRelease,
   DatabaseClose,
+  MutationPrepared,
+  MutationBeginDurable,
+  MutationHeaderWritten,
+  MutationImageDurable,
+  MutationPageWritten,
+  MutationPagesDurable,
+  MutationBeforeCommit,
+  MutationCommitted,
 };
 
 class IoFaultInjector final {
 public:
   static void arm(IoFaultPoint point, std::size_t occurrence = 1);
-  static void armCrash(IoFaultPoint point);
+  static void armCrash(IoFaultPoint point, std::size_t occurrence = 1);
   static void clear() noexcept;
   [[nodiscard]] static bool isArmed(IoFaultPoint point);
   [[nodiscard]] static bool consume(IoFaultPoint point);

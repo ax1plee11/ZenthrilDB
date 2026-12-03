@@ -9,7 +9,7 @@
 
 namespace zenthrildb {
 namespace {
-constexpr std::size_t kFaultPointCount = static_cast<std::size_t>(IoFaultPoint::DatabaseClose) + 1;
+constexpr std::size_t kFaultPointCount = static_cast<std::size_t>(IoFaultPoint::MutationCommitted) + 1;
 std::mutex gMutex;
 std::array<std::size_t, kFaultPointCount> gCountdowns{};
 std::array<bool, kFaultPointCount> gCrash{};
@@ -34,13 +34,15 @@ void IoFaultInjector::arm(IoFaultPoint point, std::size_t occurrence) {
 #endif
 }
 
-void IoFaultInjector::armCrash(IoFaultPoint point) {
+void IoFaultInjector::armCrash(IoFaultPoint point, std::size_t occurrence) {
 #ifdef ZENTHRILDB_ENABLE_FAULT_INJECTION
+  if (occurrence == 0) throw std::invalid_argument("Fault occurrence must be positive");
   std::lock_guard lock(gMutex);
-  gCountdowns[indexOf(point)] = 1;
+  gCountdowns[indexOf(point)] = occurrence;
   gCrash[indexOf(point)] = true;
 #else
   (void)point;
+  (void)occurrence;
   throw std::logic_error("Fault injection is disabled in this build");
 #endif
 }

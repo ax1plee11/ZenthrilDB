@@ -15,10 +15,7 @@ public:
   FreePageManager(FileManager& fileManager, StorageMutationCoordinator& mutationCoordinator);
 
   [[nodiscard]] PageId allocatePage();
-  [[nodiscard]] PageId allocatePageDeferred();
-  void completeDeferredAllocation(PageId pageId);
   void freePage(PageId pageId);
-  void freePageDeferred(PageId pageId);
   void load();
   void save();
   [[nodiscard]] Page snapshotFreeListPage() const;
@@ -27,6 +24,12 @@ public:
 
 private:
   friend class SnapshotBaseline;
+  friend class MetadataManager;
+  friend class PageManager;
+  [[nodiscard]] PageId allocatePageDeferred();
+  void completeDeferredAllocation(PageId pageId);
+  void freePageDeferred(PageId pageId);
+  [[nodiscard]] bool isCataloged(PageId pageId) const;
   explicit FreePageManager(FileManager& fileManager) : fileManager_(fileManager) {}
   [[nodiscard]] StorageMutationCoordinator& mutations() const;
   Page buildFreePage() const;

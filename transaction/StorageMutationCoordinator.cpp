@@ -5,6 +5,7 @@
 #include "transaction/TransactionManager.hpp"
 #include "wal/LogPayload.hpp"
 #include "wal/LogManager.hpp"
+#include "storage/IoFaultInjector.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -62,9 +63,11 @@ void StorageMutationCoordinator::writePagesAtomically(
     page.header().version = Page::kFormatVersionV2;
   }
 
+  IoFaultInjector::failIfArmed(IoFaultPoint::MutationPrepared);
   auto transaction = transactions_.begin();
   std::uint64_t previousTxLsn = 0;
   try {
+    IoFaultInjector::failIfArmed(IoFaultPoint::MutationBeginDurable);
     if (beforeHeader) {
       const auto beforeHeaderImage = serializeHeader(*beforeHeader);
       auto targetHeader = files_.header();
@@ -82,6 +85,7 @@ void StorageMutationCoordinator::writePagesAtomically(
         });
       previousTxLsn = headerLsn.value();
       files_.restoreHeaderImage(afterHeaderImage, false);
+      IoFaultInjector::failIfArmed(IoFaultPoint::MutationHeaderWritten);
       }
     } else if (resultingPageCount && *resultingPageCount != files_.header().totalPages) {
       throw std::invalid_argument("Changing the database page count requires a before-header image");
@@ -113,11 +117,16 @@ void StorageMutationCoordinator::writePagesAtomically(
           });
         });
       previousTxLsn = pageLsn.value();
+      IoFaultInjector::failIfArmed(IoFaultPoint::MutationImageDurable);
       afterPage.setPageLsn(pageLsn.value());
       files_.writePage(afterPage);
+      IoFaultInjector::failIfArmed(IoFaultPoint::MutationPageWritten);
     }
     files_.flush();
+    IoFaultInjector::failIfArmed(IoFaultPoint::MutationPagesDurable);
+    IoFaultInjector::failIfArmed(IoFaultPoint::MutationBeforeCommit);
     transactions_.commit(transaction.id());
+    IoFaultInjector::failIfArmed(IoFaultPoint::MutationCommitted);
   } catch (...) {
     files_.markFailed();
     throw;

@@ -20,7 +20,6 @@ public:
   [[nodiscard]] Page allocatePage(PageType type);
   [[nodiscard]] Page allocatePage(PageType type, std::string owner);
   void freePage(PageId pageId);
-  void freePageAndWrite(PageId pageId, const Page& updatedPage);
   [[nodiscard]] Page readPage(PageId pageId);
   [[nodiscard]] std::uint64_t databasePageCount() const;
   void writePage(const Page& page);
@@ -31,6 +30,14 @@ public:
 
 private:
   friend class RecordManager;
+  struct OwnedMutation {
+    std::function<Page(PageId, PageType)> read;
+    std::function<PageId(PageType)> allocate;
+    std::vector<Page> writes;
+    std::vector<PageId> frees;
+  };
+  void mutateOwnedPages(const std::string& owner, const std::function<void(OwnedMutation&)>& plan);
+  void freePageAndWrite(PageId pageId, const Page& updatedPage);
   void allocatePageAndWrite(Page page, std::string owner, Page updatedPage,
                             const std::function<void(Page&, PageId)>& linkPage);
   [[nodiscard]] PageDirectoryEntry makeDirectoryEntry(const Page& page, std::string owner, PageStatus status) const;

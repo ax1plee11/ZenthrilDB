@@ -19,9 +19,9 @@ using zenthrildb::Byte;
 using zenthrildb::DatabaseRuntime;
 
 enum class Command {
-  VerifySnapshot, VerifyBaseline,
+  Verify, VerifySnapshot, VerifyBaseline,
   Checkpoint,
-  Create, Check, Backup, Snapshot, ReduceWal, InstallWal, CreateTable, RenameTable, DropTable, ListTables, Put, Get, Erase, Scan,
+  Create, Check, Backup, Snapshot, ReduceWal, InstallWal, CreateTable, RenameTable, DropTable, ListTables, CreateIndex, Put, Get, Erase, Scan, ScanIndex,
 };
 
 struct Invocation {
@@ -31,6 +31,7 @@ struct Invocation {
 };
 
 constexpr Invocation invocations[] = {
+  {"verify", Command::Verify, 1},
   {"verify-snapshot", Command::VerifySnapshot, 1},
   {"verify-baseline", Command::VerifyBaseline, 1},
   {"checkpoint", Command::Checkpoint, 1},
@@ -48,18 +49,21 @@ constexpr Invocation invocations[] = {
   {"get", Command::Get, 3},
   {"erase", Command::Erase, 3},
   {"scan", Command::Scan, 2},
+  {"create-index", Command::CreateIndex, 2},
+  {"scan-index", Command::ScanIndex, 2},
 };
 
 void printUsage(std::ostream& output) {
   output << "ZenthrilDB " ZENTHRILDB_VERSION "\n"
             "Usage: zenthrildb COMMAND DATABASE [ARGUMENTS]\n"
-            "  create | check | checkpoint | list-tables DATABASE\n"
+            "  create | check | verify | checkpoint | list-tables DATABASE\n"
             "  backup | snapshot DATABASE NEW_DIRECTORY\n"
             "  reduce-wal DATABASE NEW_DIRECTORY\n"
             "  install-wal DATABASE CANDIDATE_DATABASE\n"
             "  snapshot DATABASE NEW_DIRECTORY --require-baseline\n"
             "  verify-snapshot | verify-baseline DATABASE\n"
             "  create-table | drop-table | scan DATABASE TABLE\n"
+            "  create-index | scan-index DATABASE TABLE\n"
             "  rename-table DATABASE TABLE NEW_NAME\n"
             "  put DATABASE TABLE KEY HEX_VALUE\n"
             "  get | erase DATABASE TABLE KEY\n"
@@ -135,6 +139,12 @@ int run(std::span<const std::string> args) {
     throw std::invalid_argument("DATABASE must end in .zdb");
   }
   const auto command = invocation->command;
+  if (command == Command::Verify) {
+    const auto report = DatabaseRuntime::verifyDatabase(path);
+    std::cout << "{\"pages_checked\":" << report.pagesChecked
+              << ",\"wal_records_checked\":" << report.walRecordsChecked << "}\n";
+    return 0;
+  }
   if (command == Command::VerifySnapshot || command == Command::VerifyBaseline) {
     const auto manifest = DatabaseRuntime::verifySnapshot(path, command == Command::VerifyBaseline);
     std::cout << "{\"snapshot_lsn\":" << manifest.identity.snapshotLsn
@@ -158,6 +168,7 @@ int run(std::span<const std::string> args) {
   DatabaseRuntime db(path, command == Command::Create);
 
   switch (command) {
+    case Command::Verify:
     case Command::VerifySnapshot:
     case Command::VerifyBaseline:
     case Command::ReduceWal:
@@ -187,6 +198,9 @@ int run(std::span<const std::string> args) {
     case Command::CreateTable:
       (void)db.createTable(args[2]);
       return 0;
+    case Command::CreateIndex:
+      (void)db.records().enableIndex(args[2]);
+      return 0;
     case Command::RenameTable:
       return db.renameTable(args[2], args[3]) ? 0 : notFound("table");
     case Command::DropTable:
@@ -206,11 +220,16 @@ int run(std::span<const std::string> args) {
     case Command::Erase:
       return db.records().erase(args[2], args[3]) ? 0 : notFound("key");
     case Command::Scan:
-      for (const auto& [key, stored] : db.records().scan(args[2])) {
+    case Command::ScanIndex: {
+      const auto rows = command == Command::ScanIndex
+        ? db.records().rangeIndexed(args[2], std::nullopt, std::nullopt, 1000)
+        : db.records().scan(args[2]);
+      for (const auto& [key, stored] : rows) {
         std::cout << "{\"key_hex\":\"" << encodeHex(key) << "\",\"value_hex\":\""
                   << encodeHex(stored) << "\"}\n";
       }
       return 0;
+    }
   }
   throw std::logic_error("Unknown command");
 }

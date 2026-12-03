@@ -2,6 +2,7 @@
 
 #include "storage/BinaryIO.hpp"
 #include "storage/BinaryFormat.hpp"
+#include "storage/PageDirectory.hpp"
 
 #include <stdexcept>
 #include <limits>
@@ -19,7 +20,11 @@ StorageMutationCoordinator& FreePageManager::mutations() const {
 }
 
 PageId FreePageManager::allocatePage() {
+  auto operation = fileManager_.operation();
   std::lock_guard lock(mutex_);
+  if (!freePages_.empty() && isCataloged(*freePages_.begin())) {
+    throw std::invalid_argument("Cataloged free pages must be allocated through PageManager");
+  }
   const auto beforeHeader = fileManager_.header();
   PageId pageId{};
   if (auto recycled = freePages_.acquire()) {
@@ -35,11 +40,13 @@ PageId FreePageManager::allocatePage() {
   reserved.header().pageType = PageType::Reserved;
   const auto finalCount = std::max<std::uint64_t>(beforeHeader.totalPages,
     static_cast<std::uint64_t>(pageId) + 1);
-  mutations().writePagesAtomically({reserved, serializeFreeListPage()}, beforeHeader, finalCount);
+  try { mutations().writePagesAtomically({reserved, serializeFreeListPage()}, beforeHeader, finalCount); }
+  catch (...) { fileManager_.markFailed(); throw; }
   return pageId;
 }
 
 PageId FreePageManager::allocatePageDeferred() {
+  auto operation = fileManager_.operation();
   std::lock_guard lock(mutex_);
   PageId pageId{};
   if (auto recycled = freePages_.acquire()) {
@@ -62,6 +69,7 @@ PageId FreePageManager::allocatePageDeferred() {
 }
 
 void FreePageManager::completeDeferredAllocation(PageId pageId) {
+  auto operation = fileManager_.operation();
   std::lock_guard lock(mutex_);
   if (pendingAllocations_.erase(pageId) != 1) {
     throw std::logic_error("Page id has no pending allocation");
@@ -69,29 +77,46 @@ void FreePageManager::completeDeferredAllocation(PageId pageId) {
 }
 
 void FreePageManager::freePage(PageId pageId) {
+  auto operation = fileManager_.operation();
+  if (pageId < kFirstUserPageId || pageId >= fileManager_.header().totalPages) {
+    throw std::invalid_argument("Free page id is outside the user page range");
+  }
+  const auto existing = fileManager_.readPage(pageId);
+  if (existing.header().pageId != pageId) throw std::invalid_argument("Free page slot/id mismatch");
+  if (existing.header().pageType == PageType::Free && freePages_.contains(pageId)) return;
+  if (existing.header().pageType != PageType::Reserved || isCataloged(pageId)) {
+    throw std::invalid_argument("Only standalone Reserved pages can be freed directly; use PageManager or dropTable");
+  }
   freePageDeferred(pageId);
   Page page;
   page.header().pageId = pageId;
   page.header().pageType = PageType::Free;
   std::lock_guard lock(mutex_);
-  mutations().writePagesAtomically({page, serializeFreeListPage()});
+  try { mutations().writePagesAtomically({page, serializeFreeListPage()}); }
+  catch (...) { fileManager_.markFailed(); throw; }
 }
 
 void FreePageManager::freePageDeferred(PageId pageId) {
+  auto operation = fileManager_.operation();
   std::lock_guard lock(mutex_);
-  if (pageId < kFirstUserPageId) {
+  if (pageId < kFirstUserPageId || pageId >= fileManager_.header().totalPages || pendingAllocations_.contains(pageId)) {
     throw std::invalid_argument("Reserved page cannot be added to free page list");
   }
+  const auto page = fileManager_.readPage(pageId);
+  if (page.header().pageId != pageId || page.header().pageType == PageType::Metadata ||
+      page.header().pageType == PageType::Free) throw std::invalid_argument("Page cannot enter deferred free state");
   if (!freePages_.contains(pageId)) checkFreeListCapacityLocked(1);
   freePages_.add(pageId);
 }
 
 void FreePageManager::load() {
   std::lock_guard lock(mutex_);
-  loadFreeListFromDisk();
+  try { loadFreeListFromDisk(); }
+  catch (...) { fileManager_.markFailed(); throw; }
 }
 
 void FreePageManager::save() {
+  auto operation = fileManager_.operation();
   std::lock_guard lock(mutex_);
   persistFreeListToDisk();
 }
@@ -122,7 +147,8 @@ Page FreePageManager::buildFreePage() const {
 }
 
 void FreePageManager::persistFreeListToDisk() {
-  mutations().writePagesAtomically({serializeFreeListPage()});
+  try { mutations().writePagesAtomically({serializeFreeListPage()}); }
+  catch (...) { fileManager_.markFailed(); throw; }
 }
 
 Page FreePageManager::serializeFreeListPage() const {
@@ -163,6 +189,11 @@ void FreePageManager::loadFreeListFromDisk() {
     throw std::invalid_argument("Unsupported free page list format version");
   }
   const auto count = binary::readLittleEndian<std::uint32_t>(payload, offset);
+  if (page.header().pageId != kFreePageListPageId || page.header().pageType != PageType::Free ||
+      (version == 0 && (count != 0 || page.header().usedBytes != 0)) ||
+      (version != 0 && page.header().usedBytes != format::kFreePageListEntriesOffset + std::uint64_t{count} * sizeof(PageId))) {
+    throw std::invalid_argument("Free-list header or used length is invalid");
+  }
   if (count > (payload.size() - format::kFreePageListEntriesOffset) / sizeof(PageId)) {
     throw std::invalid_argument("Free page list count exceeds payload capacity");
   }
@@ -172,11 +203,33 @@ void FreePageManager::loadFreeListFromDisk() {
       throw std::invalid_argument("Free page list is truncated");
     }
     const auto pageId = binary::readLittleEndian<PageId>(payload, offset);
-    if (pageId < kFirstUserPageId || !seen.insert(pageId).second) {
+    if (pageId < kFirstUserPageId || pageId >= fileManager_.header().totalPages || !seen.insert(pageId).second) {
       throw std::invalid_argument("Invalid or duplicate free page id");
+    }
+    const auto freePage = fileManager_.readPage(pageId);
+    if (freePage.header().pageId != pageId || freePage.header().pageType != PageType::Free) {
+      throw std::invalid_argument("Free-list references an occupied or incorrect physical page");
     }
     freePages_.add(pageId);
   }
+}
+
+bool FreePageManager::isCataloged(PageId id) const {
+  const auto root = fileManager_.readPage(kPageDirectoryPageId);
+  if (root.header().usedBytes == 0) return false; // Initial, uninitialized legacy directory.
+  std::size_t offset = 0;
+  const auto version = binary::readLittleEndian<std::uint32_t>(root.payload(), offset);
+  PageDirectory directory;
+  if (version == PageDirectory::kChainedVersion) {
+    auto next = directory.deserializeChunk(root);
+    PageId previous = kPageDirectoryPageId;
+    while (next) {
+      if (next <= previous || next >= fileManager_.header().totalPages) throw std::invalid_argument("Invalid directory continuation");
+      previous = next;
+      next = directory.deserializeChunk(fileManager_.readPage(next));
+    }
+  } else directory.deserialize(root.payload());
+  return directory.get(id) != nullptr;
 }
 
 } // namespace zenthrildb
