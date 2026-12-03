@@ -163,6 +163,59 @@ void clonePair(const std::filesystem::path& a, const std::filesystem::path& b) {
   std::filesystem::copy_file(databaseWalPath(a),databaseWalPath(b));
 }
 
+void legacyIndexOwnership() {
+  Sandbox sb;
+  const auto path = sb.dir / "legacy.zdb";
+  PageId assigned{}, reserved{};
+  {
+    // Recreate a Stage 8 low-level manager graph that permitted generic Index pages.
+    FileManager files;
+    files.createDatabase(path, true);
+    LogManager wal(databaseWalPath(path), files.header(), files.walIdentity(), false, files.ownership());
+    TransactionManager transactions(wal);
+    StorageMutationCoordinator mutations(files, wal, transactions);
+    FreePageManager freePages(files, mutations);
+    freePages.load();
+    MetadataManager metadata(files, freePages, mutations);
+    metadata.saveMetadata();
+    (void)metadata.createTable("legacy");
+    PageManager pages(files, freePages, metadata);
+    auto a = pages.allocatePage(PageType::Index, "legacy");
+    auto b = pages.allocatePage(PageType::Index, "future");
+    assigned = a.header().pageId;
+    reserved = b.header().pageId;
+    a.header().usedBytes = b.header().usedBytes = 1;
+    a.payload()[0] = 42;
+    b.payload()[0] = 43;
+    pages.writePage(a);
+    pages.writePage(b);
+  }
+  verifyUnchanged(path, true);
+  {
+    DatabaseRuntime db(path);
+    rejects([&] { (void)db.records().enableIndex("legacy"); });
+    assert(db.renameTable("legacy", "renamed"));
+    rejects([&] { (void)db.records().enableIndex("renamed"); });
+    (void)db.createTable("future");
+    assert(db.dropTable("future"));
+    (void)db.createTable("indexed");
+    assert(db.records().enableIndex("indexed"));
+    rejects([&] { (void)db.renameTable("indexed", "future"); });
+    assert(db.tableExists("indexed") && !db.tableExists("future"));
+    assert(db.records().rangeIndexed("indexed", std::nullopt, std::nullopt, 1).empty());
+    assert(db.dropTable("renamed"));
+  }
+  verifyUnchanged(path, true);
+  {
+    FileManager files;
+    files.openDatabase(path);
+    const auto a = files.readPage(assigned);
+    const auto b = files.readPage(reserved);
+    assert(a.header().pageType == PageType::Index && a.payload()[0] == 42);
+    assert(b.header().pageType == PageType::Index && b.payload()[0] == 43);
+  }
+}
+
 void diskCases() {
   Sandbox sb;
   const auto db = sb.dir / "index.zdb";
@@ -274,6 +327,7 @@ void mutationFaults(const char* executable) {
 
 void test_bptree(const char* executable) {
   memoryCases();
+  legacyIndexOwnership();
   diskCases();
 #ifdef ZENTHRILDB_ENABLE_FAULT_INJECTION
   mutationFaults(executable);

@@ -163,6 +163,7 @@ void RecordManager::validate() {
   std::lock_guard lock(mutex_);
   std::unordered_set<PageId> reachable;
   std::unordered_set<PageId> indexedPages;
+  std::unordered_set<std::string> indexedOwners;
   for (const auto& name : metadata_.listTables()) {
     const auto table = requireTable(name);
     if (!reachable.insert(table.rootPageId()).second) throw std::runtime_error("Duplicate table root");
@@ -171,7 +172,10 @@ void RecordManager::validate() {
       if (!reachable.insert(page.header().pageId).second) throw std::runtime_error("Page belongs to multiple record chains");
     }
     const auto root = pages_.readPage(table.rootPageId());
-    if (isIndexedRoot(root)) validateIndex(table, root, heap, indexedPages);
+    if (isIndexedRoot(root)) {
+      indexedOwners.insert(name);
+      validateIndex(table, root, heap, indexedPages);
+    }
   }
   for (const auto& entry : metadata_.pageDirectory().entries()) {
     if (entry.status == PageStatus::InUse && entry.pageType == PageType::Overflow &&
@@ -179,7 +183,7 @@ void RecordManager::validate() {
       throw std::runtime_error("Allocated record page is not reachable from its owner table");
     }
     if (entry.status == PageStatus::InUse && entry.pageType == PageType::Index &&
-        metadata_.tableExists(entry.ownerTable) && !indexedPages.contains(entry.pageId)) {
+        indexedOwners.contains(entry.ownerTable) && !indexedPages.contains(entry.pageId)) {
       throw std::runtime_error("Allocated index page is not reachable from its owner table");
     }
   }

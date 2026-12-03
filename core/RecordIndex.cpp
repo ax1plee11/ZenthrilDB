@@ -1,6 +1,7 @@
 #include "core/RecordManager.hpp"
 
 #include "core/BPlusTree.hpp"
+#include "core/MetadataManager.hpp"
 #include "storage/BinaryIO.hpp"
 
 #include <algorithm>
@@ -97,6 +98,13 @@ bool RecordManager::enableIndex(std::string_view name) {
   initializeRoot(root);
   if (isIndexedRoot(root)) return false;
   if (root.header().usedBytes && at<PageId>(root.payload(), 4)) throw std::invalid_argument("Index can only be enabled on an empty table");
+  const auto entries = metadata_.pageDirectory().entries();
+  if (std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+        return entry.status == PageStatus::InUse && entry.pageType == PageType::Index &&
+               entry.ownerTable == table.name();
+      })) {
+    throw std::invalid_argument("Table already owns legacy index pages");
+  }
   pages_.mutateOwnedPages(table.name(), [&](auto& m) {
     const auto id = m.allocate(PageType::Index);
     setIndexedRoot(root, 0, id);

@@ -34,6 +34,7 @@ public:
   void validate();
 
 private:
+  friend class MetadataManager;
   struct LocatedRecord { Page page; std::uint32_t valueOffset; std::uint32_t valueSize; };
   [[nodiscard]] std::optional<LocatedRecord> find(const TableMetadata& table, std::string_view key);
   [[nodiscard]] std::vector<Page> readChain(const TableMetadata& table);

@@ -1,4 +1,5 @@
 #include "core/MetadataManager.hpp"
+#include "core/RecordManager.hpp"
 #include "storage/BinaryFormat.hpp"
 #include "storage/BinaryIO.hpp"
 
@@ -63,10 +64,11 @@ bool MetadataManager::deleteTable(const std::string& name) {
   }
 
   const auto rootPageId = table->rootPageId();
+  const auto indexed = RecordManager::isIndexedRoot(fileManager_.readPage(rootPageId));
   const auto directoryEntries = pageDirectory_.entries();
   const auto ownsDataPage = [&](const PageDirectoryEntry& entry) {
     return entry.ownerTable == name && entry.status == PageStatus::InUse &&
-      (entry.pageType == PageType::Overflow || entry.pageType == PageType::Index);
+      (entry.pageType == PageType::Overflow || (indexed && entry.pageType == PageType::Index));
   };
   freePageManager_.checkFreeListCapacity(1 + static_cast<std::size_t>(std::count_if(
     directoryEntries.begin(), directoryEntries.end(), ownsDataPage)));
@@ -118,6 +120,15 @@ bool MetadataManager::renameTable(const std::string& currentName, const std::str
   // Validate allocation/length before modifying any catalog entry.
   auto validated = *existing;
   validated.rename(newName);
+  if (RecordManager::isIndexedRoot(fileManager_.readPage(existing->rootPageId()))) {
+    const auto entries = pageDirectory_.entries();
+    if (std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+          return entry.status == PageStatus::InUse && entry.pageType == PageType::Index &&
+                 entry.ownerTable == newName;
+        })) {
+      throw std::invalid_argument("Destination table name already owns legacy index pages");
+    }
+  }
   try {
   const auto renamed = databaseMetadata_.renameTable(currentName, newName);
   if (!renamed) {
