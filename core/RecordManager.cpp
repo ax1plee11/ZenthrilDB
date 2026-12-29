@@ -70,7 +70,11 @@ void RecordManager::put(std::string_view tableName, std::string_view key, std::s
     if (!value.empty()) std::memcpy(payload.data() + existing->valueOffset, value.data(), value.size());
     writeAt<std::uint32_t>(payload, 16, static_cast<std::uint32_t>(value.size()));
     writeAt<std::uint32_t>(payload, 20, 0);
-    existing->page.header().usedBytes = static_cast<std::uint32_t>(kRecordHeaderSize + key.size() + value.size());
+    const auto used = existing->valueOffset + value.size();
+    // REC1 owns the whole payload. Also clear stale padding left by older writers.
+    auto padding = payload.subspan(used);
+    std::fill(padding.begin(), padding.end(), Byte{0});
+    existing->page.header().usedBytes = static_cast<std::uint32_t>(used);
     pages_.writePage(existing->page);
     return;
   }

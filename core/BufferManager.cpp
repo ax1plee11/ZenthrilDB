@@ -109,7 +109,8 @@ void BufferManager::evictIfNeeded() {
     return;
   }
 
-  for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+  // pin() promotes pages to the front. Evict the oldest unpinned entry.
+  for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
     auto cacheIt = cache_.find(*it);
     if (cacheIt != cache_.end() && cacheIt->second.pinCount == 0) {
       validateEntry(cacheIt->second);

@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <filesystem>
+#include <stdexcept>
 
 using namespace zenthrildb;
 
@@ -57,6 +58,34 @@ void test_buffer_manager() {
   assert(secondGuard.page().header().pageId == kPageDirectoryPageId);
   }
 
+  // Both pages are dirty. A hit on page 1 must protect it from eviction.
+  {
+    BufferManager cache(fm, 2);
+    auto dirty = [&](PageId id, Byte marker) {
+      auto guard = cache.pinGuard(id);
+      guard.page().header().usedBytes = 1;
+      guard.page().payload()[0] = marker;
+      guard.markDirty();
+    };
+    dirty(kDatabaseMetadataPageId, 11);
+    dirty(kPageDirectoryPageId, 22);
+    (void)cache.pinGuard(kDatabaseMetadataPageId);
+    (void)cache.pinGuard(kFirstUserPageId);
+    if (fm.readPage(kPageDirectoryPageId).payload()[0] != 22 ||
+        fm.readPage(kDatabaseMetadataPageId).payload()[0] == 11) {
+      throw std::runtime_error("LRU must write back page 2 and retain page 1");
+    }
+    cache.flushAll();
+    assert(fm.readPage(kDatabaseMetadataPageId).payload()[0] == 11);
+  }
+  {
+    BufferManager cache(fm, 2);
+    auto pinned = cache.pinGuard(kDatabaseMetadataPageId);
+    (void)cache.pinGuard(kPageDirectoryPageId);
+    (void)cache.pinGuard(kFirstUserPageId);
+    assert(&pinned.page() == &cache.pinGuard(kDatabaseMetadataPageId).page());
+    assert(pinned.page().payload()[0] == 11);
+  }
   fm.closeDatabase();
   removeTestDatabaseArtifacts(path);
 }

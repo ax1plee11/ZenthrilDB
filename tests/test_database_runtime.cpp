@@ -1,7 +1,11 @@
 #include "core/DatabaseRuntime.hpp"
 #include "tests/TestDatabaseFiles.hpp"
 #include "storage/IoFaultInjector.hpp"
+#include "storage/Page.hpp"
+#include "storage/DatabaseHeader.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -12,6 +16,44 @@
 using namespace zenthrildb;
 
 namespace {
+void test_record_tail(bool indexed) {
+  const auto path = std::filesystem::temp_directory_path() /
+    ("zdb_tail_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".zdb");
+  {
+    DatabaseRuntime db(path, true);
+    (void)db.createTable("records");
+    if (indexed) assert(db.records().enableIndex("records"));
+    db.records().put("records", "k", std::vector<Byte>(512, 0xab));
+  }
+  const std::vector<std::vector<Byte>> updates{{0, 42}, {}, std::vector<Byte>(800, 0xcd), {3}};
+  for (const auto& value : updates) {
+    {
+      DatabaseRuntime db(path);
+      db.records().put("records", "k", value);
+    }
+    // Inspect the persisted REC1 page before any reopening could repair it.
+    std::ifstream input(path, std::ios::binary);
+    input.seekg(DatabaseHeader::serializedSize());
+    std::array<Byte, kDefaultPageSize> image{};
+    unsigned records = 0;
+    while (input.read(reinterpret_cast<char*>(image.data()), image.size())) {
+      Page page;
+      page.deserialize(image);
+      if (page.header().pageType != PageType::Overflow) continue;
+      ++records;
+      const auto tail = page.payload().subspan(page.header().usedBytes);
+      if (!std::all_of(tail.begin(), tail.end(), [](Byte b) { return b == 0; }))
+        throw std::runtime_error("Nonzero bytes after end of stored record");
+    }
+    assert(input.eof() && input.gcount() == 0 && records == 1);
+    input.close();
+    DatabaseRuntime reopened(path);
+    assert(reopened.records().get("records", "k") == value);
+    (void)reopened.checkConsistency();
+  }
+  removeTestDatabaseArtifacts(path);
+}
+
 void test_snapshot_backup() {
   const auto directory = std::filesystem::temp_directory_path() /
     ("zenthrildb_snapshot_backup_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -152,6 +194,8 @@ void test_directory_growth() {
 } // namespace
 
 void test_database_runtime() {
+  test_record_tail(false);
+  test_record_tail(true);
   const auto path = std::filesystem::temp_directory_path() /
     ("zenthrildb_runtime_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".zdb");
   removeTestDatabaseArtifacts(path);
