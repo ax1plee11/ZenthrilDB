@@ -4,12 +4,36 @@
 #include <chrono>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace zenthrildb;
 
 void test_lock_manager() {
   using namespace std::chrono_literals;
+
+  {
+    LockManager locks;
+    const auto r = LockResourceId::page(901);
+    const TransactionId a{1}, b{2};
+    auto outer = locks.acquireGuard(a, r, LockMode::Exclusive);
+    {
+      auto inner = locks.acquireGuard(a, r, LockMode::Exclusive);
+      LockGuard moved;
+      moved = std::move(inner);
+      assert(!inner.valid());
+    }
+    assert(locks.holds(a, r));
+    assert(!locks.tryAcquire(b, r, LockMode::Exclusive));
+    locks.releaseAll(a);
+    auto fresh = locks.acquireGuard(a, r, LockMode::Exclusive);
+    outer.release();
+    assert(locks.holds(a, r));
+    fresh.release();
+    assert(locks.tryAcquire(b, r, LockMode::Exclusive));
+    { auto borrowed = locks.acquireGuard(b, r, LockMode::Shared); }
+    assert(locks.holds(b, r, LockMode::Exclusive));
+  }
 
   auto waitForWaiter = [](LockManager& locks, LockResourceId resource) {
     const auto deadline = std::chrono::steady_clock::now() + 1s;
@@ -18,6 +42,50 @@ void test_lock_manager() {
     }
     assert(locks.GetWaitQueueLength(resource) == 1);
   };
+
+  {
+    LockManager locks;
+    const auto r = LockResourceId::page(903);
+    const TransactionId a{1}, b{2};
+    assert(!LockGuard(locks, a, r).valid());
+    assert(locks.tryAcquire(a, r, LockMode::Exclusive));
+    LockGuard adopted(locks, a, r);
+    LockGuard queued;
+    std::thread waiter([&] { queued = locks.acquireGuard(b, r, LockMode::Exclusive, 2s); });
+    waitForWaiter(locks, r);
+    adopted.release();
+    waiter.join();
+    assert(queued.valid() && locks.holds(b, r));
+    auto nested = locks.acquireGuard(b, r, LockMode::Shared);
+    queued.release();
+    assert(locks.holds(b, r, LockMode::Exclusive));
+    nested.release();
+    assert(locks.activeLockCount() == 0);
+  }
+
+  {
+    LockManager locks;
+    const auto r = LockResourceId::page(902);
+    const TransactionId a{1}, b{2}, c{3};
+    assert(locks.tryAcquire(a, r, LockMode::Shared));
+    bool wrote = true, read = false;
+    std::thread writer([&] { wrote = locks.acquire(b, r, LockMode::Exclusive, 500ms); });
+    waitForWaiter(locks, r);
+    std::thread reader([&] { read = locks.acquire(c, r, LockMode::Shared, 2s); });
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (locks.GetWaitQueueLength(r) < 2 && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(1ms);
+    const auto waiting = locks.GetWaitStats().currentWaiters;
+    writer.join();
+    reader.join();
+    assert(!wrote && read);
+    assert(waiting == 2 && locks.GetWaitStats().currentWaiters == 0);
+    assert(locks.GetWaitQueueLength(r) == 0);
+    assert(!locks.upgrade(b, r, 1ms));
+    assert(locks.GetWaitStats().totalWaits == 2);
+    locks.releaseAll(c);
+    assert(locks.upgrade(a, r, 10ms));
+  }
 
   {
     LockManager locks;

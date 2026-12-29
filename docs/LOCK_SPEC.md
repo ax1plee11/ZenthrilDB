@@ -7,7 +7,6 @@ transaction isolation, MVCC, page access, and catalog changes.
 
 It does not implement:
 
-- deadlock detection
 - distributed locks
 - lock escalation
 - intention locks
@@ -57,13 +56,27 @@ to keep coupling low.
 - `activeLockCount()`
 - `activeLockCount(resource)`
 
-`LockGuard` is move-only and releases its lock in the destructor.
+`LockGuard` is move-only. The manager must outlive all guards. Each
+`acquireGuard` adds a scoped owner. Nested guards share one grant and the
+strongest acquired mode remains until explicit downgrade or final release.
+A pre-existing manual acquisition survives the last scoped release. Direct
+construction of a guard adopts an existing manual grant instead and returns
+an invalid guard if there is no grant.
+
+Explicit `release`, `releaseAll` and transaction cleanup revoke all guards
+for the affected grants. An old guard cannot release a replacement grant.
+`valid()` means the handle is attached, not that it has survived revocation.
+Use `holds` to check current transaction ownership.
+
+`upgrade` requires an existing grant. It returns false for a non-owner
+without queueing and succeeds immediately for the exclusive owner.
 
 ## Concurrency Model
 
 All lock table mutations are protected by a mutex. Waiting uses a condition
-variable and timeout-based policy. Timeout-based waiting is a deliberate MVP
-choice until deadlock detection is introduced.
+variable per waiter. Removing an unsuccessful request rechecks the queue
+under the same lock. `currentWaiters` counts pending requests only.
+Wait-for cycle detection is advisory. Timeouts still bound waiting.
 
 ## Security and Race-Condition Requirements
 
@@ -77,8 +90,7 @@ The lock manager must prevent:
 
 ## Future Work
 
-- deadlock detector
-- wait-for graph
+- validate wait-for graph accuracy for concurrent conversion and cancellation
 - lock conversion queue fairness
 - intention lock modes
 - page latch integration

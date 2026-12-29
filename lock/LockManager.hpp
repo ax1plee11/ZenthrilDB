@@ -10,6 +10,7 @@
 #include <functional>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -56,12 +57,16 @@ struct WaiterEntry {
   bool granted{false};
   bool timedOut{false};
   std::size_t queuePosition{0};
+  bool guarded{false};
 };
 
 // GrantedLock represents a lock that has been granted to a transaction.
 struct GrantedLock {
   TransactionId transactionId{};
   LockMode mode{LockMode::Shared};
+  std::size_t guards{0};
+  std::uint64_t generation{0};
+  bool manual{true};
 };
 
 // LockResourceEntry holds granted locks and the FIFO wait queue for a resource.
@@ -130,6 +135,11 @@ private:
   friend class WaitForGraph;
   friend class LockGuard;
 
+  bool acquireLocked(std::unique_lock<std::shared_mutex>& lock, TransactionId transactionId,
+                     LockResourceId resource, LockMode mode, Timeout timeout, bool guarded);
+  void releaseLocked(TransactionId transactionId, LockResourceId resource, std::uint64_t generation);
+  std::uint64_t generation_{0};
+
   [[nodiscard]] static bool compatible(LockMode requested, LockMode existing) noexcept;
 
   // Check if a lock can be granted immediately (FIFO fairness aware).
@@ -141,7 +151,7 @@ private:
                               const LockResourceEntry& entry) const;
 
   // Grant a lock immediately (for granted locks).
-  void grant(TransactionId transactionId, LockResourceId resource, LockMode mode);
+  void grant(TransactionId transactionId, LockResourceId resource, LockMode mode, bool guarded = false);
 
   // Grant a lock from the waiter queue (FIFO).
   void grantFromWaiter(LockResourceEntry& entry, WaiterEntry& waiter);
@@ -205,6 +215,8 @@ public:
   void release() noexcept;
 
 private:
+  friend class LockManager;
+  std::uint64_t generation_{0};
   LockManager* manager_{nullptr};
   TransactionId transactionId_{};
   LockResourceId resource_{};

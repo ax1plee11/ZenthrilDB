@@ -33,18 +33,22 @@ bool LockManager::acquire(TransactionId transactionId,
                           LockResourceId resource,
                           LockMode mode,
                           Timeout timeout) {
+  std::unique_lock lock(mutex_);
+  return acquireLocked(lock, transactionId, resource, mode, timeout, false);
+}
+
+bool LockManager::acquireLocked(std::unique_lock<std::shared_mutex>& lock, TransactionId transactionId,
+                                LockResourceId resource, LockMode mode, Timeout timeout, bool guarded) {
   if (!transactionId.valid()) {
     throw std::invalid_argument("Invalid transaction id for lock acquisition");
   }
 
   auto waitStart = std::chrono::steady_clock::now();
 
-  std::unique_lock lock(mutex_);
-
   // Try immediate acquisition first.
   auto& entry = getOrCreateResourceEntry(resource);
   if (canGrant(transactionId, resource, mode, entry)) {
-    grant(transactionId, resource, mode);
+    grant(transactionId, resource, mode, guarded);
     return true;
   }
 
@@ -64,7 +68,7 @@ bool LockManager::acquire(TransactionId transactionId,
   if (alreadyHolds && mode == LockMode::Exclusive && heldMode == LockMode::Shared) {
     // Try to upgrade immediately.
     if (entry.granted.size() == 1) {
-      entry.granted[0].mode = LockMode::Exclusive;
+      grant(transactionId, resource, mode, guarded);
       return true;
     }
     // Need to wait — will be enqueued as upgrade.
@@ -73,6 +77,7 @@ bool LockManager::acquire(TransactionId transactionId,
   // Need to wait — enqueue in FIFO queue.
   totalWaits_.fetch_add(1, std::memory_order_relaxed);
   auto& waiter = enqueueWaiter(resource, transactionId, mode, alreadyHolds);
+  waiter.guarded = guarded;
 
   // Update wait-for graph.
   for (const auto& granted : entry.granted) {
@@ -133,14 +138,29 @@ LockGuard LockManager::acquireGuard(TransactionId transactionId,
                                     LockResourceId resource,
                                     LockMode mode,
                                     Timeout timeout) {
-  if (!acquire(transactionId, resource, mode, timeout)) {
+  std::unique_lock lock(mutex_);
+  if (!acquireLocked(lock, transactionId, resource, mode, timeout, true)) {
     throw std::runtime_error("Timed out while acquiring lock");
   }
-  return LockGuard(*this, transactionId, resource);
+  LockGuard guard;
+  for (const auto& g : locks_.at(resource)->granted) {
+    if (g.transactionId == transactionId) {
+      guard.manager_ = this;
+      guard.transactionId_ = transactionId;
+      guard.resource_ = resource;
+      guard.generation_ = g.generation;
+      return guard;
+    }
+  }
+  throw std::logic_error("Missing grant after acquisition");
 }
 
 void LockManager::release(TransactionId transactionId, LockResourceId resource) {
   std::unique_lock lock(mutex_);
+  releaseLocked(transactionId, resource, 0);
+}
+
+void LockManager::releaseLocked(TransactionId transactionId, LockResourceId resource, std::uint64_t generation) {
   auto it = locks_.find(resource);
   if (it == locks_.end()) {
     return;
@@ -150,6 +170,13 @@ void LockManager::release(TransactionId transactionId, LockResourceId resource) 
 
   // Remove from granted locks.
   auto& granted = entry.granted;
+  if (generation != 0) {
+    auto owner = std::find_if(granted.begin(), granted.end(), [&](const GrantedLock& g) {
+      return g.transactionId == transactionId && g.generation == generation;
+    });
+    if (owner == granted.end() || owner->guards == 0) return;
+    if (--owner->guards != 0 || owner->manual) return;
+  }
   granted.erase(std::remove_if(granted.begin(), granted.end(), [&](const GrantedLock& g) {
                   return g.transactionId == transactionId;
                 }),
@@ -207,7 +234,13 @@ bool LockManager::upgrade(TransactionId transactionId, LockResourceId resource, 
   auto waitStart = std::chrono::steady_clock::now();
   std::unique_lock lock(mutex_);
 
-  auto& entry = getOrCreateResourceEntry(resource);
+  auto found = locks_.find(resource);
+  if (found == locks_.end()) return false;
+  auto& entry = *found->second;
+  const auto held = std::find_if(entry.granted.begin(), entry.granted.end(),
+                                 [&](const GrantedLock& g) { return g.transactionId == transactionId; });
+  if (held == entry.granted.end()) return false;
+  if (held->mode == LockMode::Exclusive) return true;
 
   // Check if upgrade is immediate.
   if (entry.granted.size() == 1 &&
@@ -353,7 +386,13 @@ LockWaitStats LockManager::GetWaitStats() const {
   stats.maxWaitQueueLength = maxWaitQueueLength_.load(std::memory_order_relaxed);
 
   auto waitCount = waitTracker_.waitCount.load(std::memory_order_relaxed);
-  stats.currentWaiters = waitCount;
+  {
+    std::shared_lock lock(mutex_);
+    for (const auto& [_, entry] : locks_) {
+      for (const auto& waiter : entry->waiters)
+        if (!waiter.granted && !waiter.timedOut) ++stats.currentWaiters;
+    }
+  }
 
   auto totalWaitNs = waitTracker_.totalWaitNs.load(std::memory_order_relaxed);
   auto maxWaitNs = waitTracker_.maxWaitNs.load(std::memory_order_relaxed);
@@ -471,18 +510,21 @@ bool LockManager::canGrant(TransactionId transactionId,
   return true;
 }
 
-void LockManager::grant(TransactionId transactionId, LockResourceId resource, LockMode mode) {
+void LockManager::grant(TransactionId transactionId, LockResourceId resource, LockMode mode, bool guarded) {
   auto& entry = getOrCreateResourceEntry(resource);
   auto& granted = entry.granted;
   for (auto& e : granted) {
     if (e.transactionId == transactionId) {
+      if (guarded) ++e.guards;
+      else e.manual = true;
       if (e.mode == LockMode::Shared && mode == LockMode::Exclusive) {
         e.mode = LockMode::Exclusive;
       }
       return;
     }
   }
-  granted.push_back(GrantedLock{.transactionId = transactionId, .mode = mode});
+  granted.push_back(GrantedLock{.transactionId = transactionId, .mode = mode,
+                                .guards = guarded ? 1u : 0u, .generation = ++generation_, .manual = !guarded});
 }
 
 void LockManager::grantFromWaiter(LockResourceEntry& entry, WaiterEntry& waiter) {
@@ -490,6 +532,8 @@ void LockManager::grantFromWaiter(LockResourceEntry& entry, WaiterEntry& waiter)
   for (auto& g : entry.granted) {
     if (g.transactionId == waiter.transactionId) {
       alreadyHasLock = true;
+      if (waiter.guarded) ++g.guards;
+      else if (!waiter.isUpgrade) g.manual = true;
       if (g.mode == LockMode::Shared && waiter.mode == LockMode::Exclusive) {
         g.mode = LockMode::Exclusive;
       }
@@ -497,7 +541,9 @@ void LockManager::grantFromWaiter(LockResourceEntry& entry, WaiterEntry& waiter)
     }
   }
   if (!alreadyHasLock) {
-    entry.granted.push_back(GrantedLock{.transactionId = waiter.transactionId, .mode = waiter.mode});
+    entry.granted.push_back(GrantedLock{.transactionId = waiter.transactionId, .mode = waiter.mode,
+                                        .guards = waiter.guarded ? 1u : 0u,
+                                        .generation = ++generation_, .manual = !waiter.guarded});
   }
   waiter.granted = true;
   if (waiter.cv) {
@@ -588,9 +634,12 @@ void LockManager::removeWaiter(LockResourceId resource, const WaiterEntry* waite
   if (it == locks_.end()) {
     return;
   }
+  const bool abandoned = !waiter->granted;
   it->second->waiters.remove_if([&](const WaiterEntry& w) {
     return &w == waiter;
   });
+  if (abandoned) wakeNextWaiters(*it->second);
+  if (it->second->waiters.empty() && it->second->granted.empty()) locks_.erase(it);
 }
 
 void LockManager::cancelWaiters(LockResourceEntry& entry, TransactionId transactionId) {
@@ -626,14 +675,27 @@ std::vector<TransactionId> LockManager::DetectDeadlocksInternal(TransactionId st
 // ============================================================================
 
 LockGuard::LockGuard(LockManager& manager, TransactionId transactionId, LockResourceId resource) noexcept
-    : manager_(&manager), transactionId_(transactionId), resource_(resource) {}
+    : transactionId_(transactionId), resource_(resource) {
+  // Direct construction adopts an existing manual grant, never a future one.
+  std::unique_lock lock(manager.mutex_);
+  auto entry = manager.locks_.find(resource);
+  if (entry == manager.locks_.end()) return;
+  for (auto& owner : entry->second->granted) {
+    if (owner.transactionId != transactionId) continue;
+    owner.manual = false;
+    ++owner.guards;
+    manager_ = &manager;
+    generation_ = owner.generation;
+    return;
+  }
+}
 
 LockGuard::~LockGuard() {
   release();
 }
 
 LockGuard::LockGuard(LockGuard&& other) noexcept
-    : manager_(other.manager_), transactionId_(other.transactionId_), resource_(other.resource_) {
+    : generation_(other.generation_), manager_(other.manager_), transactionId_(other.transactionId_), resource_(other.resource_) {
   other.manager_ = nullptr;
   other.transactionId_ = TransactionId{};
   other.resource_ = LockResourceId{};
@@ -643,6 +705,7 @@ LockGuard& LockGuard::operator=(LockGuard&& other) noexcept {
   if (this != &other) {
     release();
     manager_ = other.manager_;
+    generation_ = other.generation_;
     transactionId_ = other.transactionId_;
     resource_ = other.resource_;
     other.manager_ = nullptr;
@@ -654,7 +717,8 @@ LockGuard& LockGuard::operator=(LockGuard&& other) noexcept {
 
 void LockGuard::release() noexcept {
   if (manager_ != nullptr) {
-    manager_->release(transactionId_, resource_);
+    std::unique_lock lock(manager_->mutex_);
+    manager_->releaseLocked(transactionId_, resource_, generation_);
     manager_ = nullptr;
     transactionId_ = TransactionId{};
     resource_ = LockResourceId{};
