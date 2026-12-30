@@ -123,6 +123,18 @@ int main(int argc, char** argv) try {
   auto dropped = r.beginSnapshot(names);
   if (!db.dropTable("u") || dropped.get("u", "balance") != oldValue) return 22;
   if (!db.renameTable("renamed", "u")) return 23;
+  auto limited = r.beginSnapshot(names, 0);
+  auto ranged = r.beginSnapshot(names);
+  ranged.put("t", "q1", oldValue);
+  ranged.put("t", "q3", newValue);
+  if (ranged.range("t", "q1", "q3").size() != 1) return 30;
+  r.put("t", "q2", newValue);
+  if (ranged.range("t", "q1", "q3").size() != 1) return 31;
+  try { ranged.commit(); return 32; } catch (const std::runtime_error&) {}
+  if (r.get("t", "q1")) return 33;
+  try { (void)limited.get("u", "balance"); return 34; } catch (const std::length_error&) {}
+  try { limited.commit(); return 35; } catch (const std::length_error&) {}
+  if (!r.erase("t", "q2")) return 36;
   return 0;
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';

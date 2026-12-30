@@ -652,13 +652,13 @@ void RecordManager::preserve(std::string_view name, std::string_view key) {
   bool loaded = false;
   for (auto& weak : readers) {
     auto view = weak.lock();
-    if (!view || view->before.contains(key)) continue;
+    if (!view || view->budget->exhausted || view->before.contains(key)) continue;
     if (!loaded) {
       auto old = get(name, key);
       if (old) image = std::make_shared<const std::vector<Byte>>(std::move(*old));
       loaded = true;
     }
-    view->before.emplace(key, image);
+    view->remember(key, image);
   }
 }
 
@@ -671,7 +671,7 @@ void RecordManager::detach(std::string_view name) {
   if (!readers.empty()) {
     for (auto& [key, value] : scan(name)) {
       auto image = std::make_shared<const std::vector<Byte>>(std::move(value));
-      for (auto& view : readers) view->before.try_emplace(key, image);
+      for (auto& view : readers) view->remember(key, image);
     }
     for (auto& view : readers) view->detached = true;
   }
@@ -679,7 +679,8 @@ void RecordManager::detach(std::string_view name) {
 }
 
 RecordManager::SnapshotTransaction::SnapshotTransaction(
-    RecordManager& owner, std::span<const std::string_view> names) : owner_(owner) {
+    RecordManager& owner, std::span<const std::string_view> names, std::size_t historyBytes) : owner_(owner) {
+  auto budget = std::make_shared<Budget>(Budget{historyBytes});
   if (names.empty() || names.size() > 8) throw std::invalid_argument("Expected 1 to 8 tables");
   std::lock_guard lock(owner.mutex_);
   const auto generation = owner.pages_.fileManager_.pageGeneration();
@@ -690,6 +691,7 @@ RecordManager::SnapshotTransaction::SnapshotTransaction(
     if (views_.contains(name)) throw std::invalid_argument("Duplicate table");
     const auto metadata = owner.requireTable(name);
     auto view = std::make_shared<View>();
+    view->budget = budget;
     view->root = metadata.rootPageId();
     auto& readers = owner.activeViews_[metadata.name()];
     std::erase_if(readers, [](const auto& w) { return w.expired(); });
@@ -702,6 +704,9 @@ RecordManager::SnapshotTransaction::SnapshotTransaction(
 
 RecordManager::WriteTransaction& RecordManager::SnapshotTransaction::table(std::string_view name) const {
   if (!active_) throw std::logic_error("Closed snapshot");
+  std::lock_guard lock(owner_.mutex_);
+  if (views_.begin()->second->budget->exhausted)
+    throw std::length_error("Snapshot history budget exceeded");
   auto it = writes_.find(name);
   if (it == writes_.end()) throw std::invalid_argument("Table outside snapshot");
   return *it->second;
@@ -709,11 +714,11 @@ RecordManager::WriteTransaction& RecordManager::SnapshotTransaction::table(std::
 
 std::optional<std::vector<Byte>> RecordManager::SnapshotTransaction::get(
     std::string_view name, std::string_view key) const {
+  std::lock_guard snapshotLock(owner_.mutex_);
   const auto& changes = table(name).changes_;
   if (auto it = changes.find(std::string(key)); it != changes.end()) return it->second;
   if (key.empty() || key.size() > Page::kV2PayloadSize - kRecordHeaderSize)
     throw std::invalid_argument("Invalid snapshot key");
-  std::lock_guard lock(owner_.mutex_);
   reads_.emplace(name, key);
   const auto& view = *views_.find(name)->second;
   if (auto it = view.before.find(key); it != view.before.end()) {
@@ -722,6 +727,29 @@ std::optional<std::vector<Byte>> RecordManager::SnapshotTransaction::get(
   }
   if (view.detached) return std::nullopt;
   return owner_.get(name, key);
+}
+
+std::vector<std::pair<std::string, std::vector<Byte>>> RecordManager::SnapshotTransaction::range(
+    std::string_view name, std::string_view lower, std::string_view upper) const {
+  std::lock_guard lock(owner_.mutex_);
+  const auto& changes = table(name).changes_;
+  if (upper < lower) throw std::invalid_argument("Reversed snapshot range");
+  auto& view = *views_.find(name)->second;
+  std::map<std::string, std::vector<Byte>> rows;
+  if (!view.detached)
+    for (auto& [key, value] : owner_.scan(name))
+      if (lower <= key && key < upper) rows.emplace(key, std::move(value));
+  auto overlay = [&](const auto& values) {
+    for (const auto& [key, value] : values) {
+      if (key < lower || key >= upper) continue;
+      if (value) rows.insert_or_assign(key, *value);
+      else rows.erase(key);
+    }
+  };
+  overlay(view.before);
+  overlay(changes);
+  view.scanned = true;
+  return {rows.begin(), rows.end()};
 }
 
 void RecordManager::SnapshotTransaction::put(std::string_view name, std::string_view key,
@@ -746,7 +774,12 @@ void RecordManager::SnapshotTransaction::commit() {
   std::vector<PageId> roots;
   for (const auto& [name, tx] : pending)
     if (!tx->changes_.empty()) roots.push_back(views.at(name)->root);
-  if (roots.empty()) return;
+  if (roots.empty()) {
+    std::lock_guard lock(owner_.mutex_);
+    if (views.begin()->second->budget->exhausted)
+      throw std::length_error("Snapshot history budget exceeded");
+    return;
+  }
   // Never wait for a table while holding the runtime mutex.
   std::ranges::sort(roots);
   const TransactionId id{owner_.nextLockId_.fetch_add(1)};
@@ -757,11 +790,14 @@ void RecordManager::SnapshotTransaction::commit() {
     guards.push_back(std::move(guard));
   }
   std::lock_guard lock(owner_.mutex_);
+  if (views.begin()->second->budget->exhausted)
+    throw std::length_error("Snapshot history budget exceeded");
   for (const auto& [name, key] : reads_)
     if (views.at(name)->before.contains(key)) throw std::runtime_error("Snapshot read conflict");
   for (const auto& [name, tx] : pending) {
     const auto& view = *views.at(name);
     if (view.detached) throw std::runtime_error("Snapshot schema conflict");
+    if (view.scanned && !view.before.empty()) throw std::runtime_error("Snapshot range conflict");
     for (const auto& [key, value] : tx->changes_)
       if (view.before.contains(key)) throw std::runtime_error("Snapshot write conflict");
   }

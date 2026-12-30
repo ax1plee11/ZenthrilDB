@@ -68,7 +68,24 @@ public:
 
   class SnapshotTransaction final {
     friend class RecordManager;
+    struct Budget {
+      std::size_t remaining;
+      bool exhausted{};
+    };
     struct View {
+      std::shared_ptr<Budget> budget;
+      bool scanned{};
+      void remember(std::string_view key, const std::shared_ptr<const std::vector<Byte>>& image) {
+        if (budget->exhausted || before.contains(key)) return;
+        const auto charge = 128u + key.size() + (image ? image->size() : 0u);
+        if (charge > budget->remaining) {
+          budget->exhausted = true;
+          before.clear();
+          return;
+        }
+        before.emplace(key, image);
+        budget->remaining -= charge;
+      }
       PageId root{};
       bool detached{};
       std::map<std::string, std::shared_ptr<const std::vector<Byte>>, std::less<>> before;
@@ -82,15 +99,19 @@ public:
   public:
     SnapshotTransaction(const SnapshotTransaction&) = delete;
     SnapshotTransaction(SnapshotTransaction&&) = delete;
-    SnapshotTransaction(RecordManager& owner, std::span<const std::string_view> names);
+    SnapshotTransaction(RecordManager& owner, std::span<const std::string_view> names,
+                        std::size_t historyBytes = 16u * 1024 * 1024);
+    [[nodiscard]] std::vector<std::pair<std::string, std::vector<Byte>>> range(
+        std::string_view name, std::string_view lower, std::string_view upper) const;
     [[nodiscard]] std::optional<std::vector<Byte>> get(std::string_view name, std::string_view key) const;
     void put(std::string_view name, std::string_view key, std::span<const Byte> value);
     void erase(std::string_view name, std::string_view key);
     void rollback() noexcept;
     void commit();
   };
-  [[nodiscard]] SnapshotTransaction beginSnapshot(std::span<const std::string_view> names) {
-    return SnapshotTransaction(*this, names);
+  [[nodiscard]] SnapshotTransaction beginSnapshot(std::span<const std::string_view> names,
+                                                   std::size_t historyBytes = 16u * 1024 * 1024) {
+    return SnapshotTransaction(*this, names, historyBytes);
   }
 
 private:

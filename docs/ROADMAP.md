@@ -1,5 +1,7 @@
 # Дорожная карта ZenthrilDB
 
+[Stage 11 — локальные прототипы и ограничения](STAGE11_RU.md). Номера версий в таблице и номера этапов разработки независимы.
+
 Развитие исходного C++23 storage engine малыми проверяемыми этапами. Совместимость `.zdb`/`.wal` сохраняется либо описывается отдельной миграцией. Наличие интерфейса или класса не означает production-гарантию.
 
 [Архитектура ZenthrilDB v1.0 и Fortress‑20](architecture/DATABASE_ARCHITECTURE.md) сохраняет порядок ядра и задаёт параллельные меры безопасного хранения. [Карта этапов и приёмки](roadmap/FORTRESS_ROADMAP.md).
@@ -18,11 +20,11 @@
 | v0.10 Reliability validation | Partial; release gate remains open | Windows/Ubuntu Debug and Release pass; WAL/page sync, automatic locked startup recovery, persistent PageDirectory coordination through PageManager, DatabaseRuntime ownership, fault injection and selected crash/recovery tests exist. Real ENOSPC/media failure, hardware power loss and broader crash-point coverage remain |
 | v0.11 IPC storage prototype | Authorized, gated | Начинать после закрытия reliability gaps; отдельный процесс и IPC v1 с изолированными тестовыми записями |
 | v0.12 MVCC foundation | Planned | Видимость версий и snapshot model |
-| v0.13 B+Tree foundation | Planned | Страничный индекс |
+| v0.13 B+Tree foundation | Implemented | [Страничный индекс и компактный вариант](STAGE10_INTEGRATION_RU.md) |
 | v0.14 Catalog and Record Manager | Partial | Версионированные записи, атомарный CRUD и многостраничный каталог страниц. Открыты масштабирование каталога таблиц и free-list, многостраничные значения |
-| v0.15 Query Engine MVP | Planned | Логические операции над записями |
-| v0.16 SQL Parser MVP | Planned | Ограниченный DDL/DML |
-| v0.17 Optimizer foundation | Planned | Простая rule-based оптимизация |
+| v0.15 Query Engine MVP | External prototype | Проекция и выборка через CLI. Встроенный исполнитель остаётся в плане |
+| v0.16 SQL Parser MVP | External prototype | Четыре формы команд над KV. Полноценный синтаксический анализ остаётся в плане |
+| v0.17 Optimizer foundation | Planned | В прототипе есть только выбор get/scan по форме запроса |
 | v1.0 Local DB MVP | Planned | Проверенная сохранность, транзакции, записи и базовый SQL |
 | Zenthril shadow trial | Planned, gated | Только некритичные журналы; PostgreSQL authoritative; сверка и rollback |
 
