@@ -211,6 +211,11 @@ void test_database_runtime() {
       DatabaseRuntime runtime(crashPath, true);
       (void)runtime.createTable("records");
       runtime.records().put("records", "stable", std::vector<Byte>{1, 2, 3});
+      // Only reuse changes the free list and generates a fourth page write.
+      if (failWriteAt == 4) {
+        runtime.records().put("records", "recycle", {});
+        assert(runtime.records().erase("records", "recycle"));
+      }
       const std::vector<Byte> value{4, 5, 6};
       IoFaultInjector::arm(IoFaultPoint::PageWrite, failWriteAt);
       bool injectedFailure = false;
@@ -222,7 +227,7 @@ void test_database_runtime() {
       DatabaseRuntime recovered(crashPath);
       assert(!recovered.records().get("records", "interrupted"));
       assert(recovered.records().get("records", "stable") == (std::vector<Byte>{1, 2, 3}));
-      assert(recovered.checkConsistency().pagesChecked == kFirstUserPageId + 2);
+      assert(recovered.checkConsistency().pagesChecked == kFirstUserPageId + 2 + (failWriteAt == 4));
       recovered.records().put("records", "after-recovery", std::vector<Byte>{10});
     }
     {
@@ -266,6 +271,18 @@ void test_database_runtime() {
     assert(firstRead && *firstRead == firstValue);
     const std::vector<Byte> updatedValue{9, 8, 7, 6};
     runtime.records().put("records", "alpha", updatedValue);
+    assert(runtime.records().get("records", "alpha") == updatedValue);
+    const std::string binaryKey("alpha\0x", 7);
+    assert(!runtime.records().get("records", binaryKey));
+    runtime.records().put("records", binaryKey, firstValue);
+    assert(runtime.records().get("records", binaryKey) == firstValue);
+    assert(runtime.records().erase("records", "alpha"));
+    assert(!runtime.records().get("records", "alpha"));
+    runtime.records().put("records", "alpha", updatedValue);
+    assert(runtime.records().get("records", "alpha") == updatedValue);
+    assert(runtime.records().get("records", binaryKey) == firstValue);
+    assert(runtime.records().erase("records", binaryKey));
+    assert(!runtime.records().get("records", binaryKey));
     assert(runtime.records().scan("records").size() == 1);
     const std::vector<Byte> emptyValue{};
     runtime.records().put("records", "empty-value", emptyValue);

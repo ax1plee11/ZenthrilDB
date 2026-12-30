@@ -53,6 +53,11 @@ public:
   void restoreHeaderImage(const std::array<Byte, DatabaseHeader::serializedSize()>& image, bool truncateTail);
   void markFailed() noexcept { failed_ = true; }
   void ensureUsable() const { std::lock_guard lock(mutex_); ensureOpen(); }
+  [[nodiscard]] std::uint64_t pageGeneration() const {
+    std::lock_guard lock(mutex_);
+    ensureOpen();
+    return pageGeneration_;
+  }
 
   [[nodiscard]] const DatabaseHeader& header() const noexcept { return header_; }
   [[nodiscard]] const std::optional<WalIdentity>& walIdentity() const noexcept { return walIdentity_; }
@@ -86,6 +91,7 @@ private:
   std::optional<WalIdentity> walIdentity_;
   std::optional<std::uint64_t> recoverySnapshotBoundary_;
   std::atomic<bool> failed_{false};
+  std::uint64_t pageGeneration_{};
   bool readOnly_{false};
 };
 

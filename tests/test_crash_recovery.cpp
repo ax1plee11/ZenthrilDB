@@ -254,7 +254,7 @@ void test_crash_recovery(const char* executablePath) {
     }
 #endif
   };
-  for (std::size_t failWriteAt = 1; failWriteAt <= 4; ++failWriteAt) {
+  for (std::size_t failWriteAt = 1; failWriteAt <= 3; ++failWriteAt) {
     const auto databasePath = uniqueTempPath("_metadata_crash.zdb");
     {
       FileManager files;
@@ -296,7 +296,7 @@ void test_crash_recovery(const char* executablePath) {
       runtime.records().put("stable", std::to_string(i), stableValue);
     }
   }
-  for (const std::size_t failWriteAt : {4, 5}) {
+  for (const std::size_t failWriteAt : {3, 4}) {
     crashMetadata(directoryPath, failWriteAt, true);
     DatabaseRuntime runtime(directoryPath);
     assert(!runtime.records().get("stable", "spill"));

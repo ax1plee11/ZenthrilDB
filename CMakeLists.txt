@@ -95,6 +95,26 @@ endif()
 if(ZENTHRILDB_BUILD_TESTS)
   enable_testing()
 
+  add_executable(zenthrildb_write_tests tests/test_write_transaction.cpp)
+  target_link_libraries(zenthrildb_write_tests PRIVATE zenthrildb_core)
+  add_test(NAME ZenthrilDBWrite COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:zenthrildb_write_tests> -DMODE=$<CONFIG> -DFORMAT=heap
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/write_transaction.cmake)
+  add_test(NAME ZenthrilDBMixedIndexWrite COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:zenthrildb_write_tests> -DMODE=$<CONFIG> -DFORMAT=mixed
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/write_transaction.cmake)
+
+  add_executable(zenthrildb_batch_tests tests/test_read_batch.cpp)
+  target_link_libraries(zenthrildb_batch_tests PRIVATE zenthrildb_core)
+  add_test(NAME ZenthrilDBBatch COMMAND zenthrildb_batch_tests)
+
+  add_executable(zenthrildb_index_tests tests/test_bplus_index.cpp)
+  target_include_directories(zenthrildb_index_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME ZenthrilDBIndex COMMAND zenthrildb_index_tests)
+
+  add_executable(zenthrildb_benchmark_index tools/benchmark_index.cpp)
+  target_link_libraries(zenthrildb_benchmark_index PRIVATE zenthrildb_core)
+
   add_executable(zenthrildb_tests
     tests/test_main.cpp
     tests/test_crc_manager.cpp

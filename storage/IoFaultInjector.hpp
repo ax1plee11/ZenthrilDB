@@ -71,6 +71,7 @@ enum class IoFaultPoint {
   MutationPagesDurable,
   MutationBeforeCommit,
   MutationCommitted,
+  IndexLeafLoad,
 };
 
 class IoFaultInjector final {

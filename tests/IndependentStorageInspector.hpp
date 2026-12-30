@@ -251,8 +251,31 @@ inline Snapshot inspect(const std::filesystem::path& database) {
     const auto rootPage = page(root);
     require(number(rootPage, 4) == 2, "table root physical type");
     std::uint32_t recordId = 0;
-    if (number(rootPage, 12)) {
-      require(number(rootPage, 12) == 8 && number(rootPage, 20) == 0x31544252, "table root encoding");
+    const auto used = number(rootPage, 12);
+    const auto format = number(rootPage, 20);
+    std::vector<std::uint32_t> indexed;
+    std::map<std::string, std::uint32_t> live;
+    if (used) {
+      require(used >= 8 && used <= 8164 && used % 4 == 0, "table root length");
+      const auto readLeaf = [&](auto bytes) {
+        const auto size = number(bytes, 12);
+        require(size >= 8 && size <= 8 + 4 * 192 && size % 4 == 0, "leaf size");
+        for (std::size_t offset = 8; offset < size; offset += 4)
+          indexed.push_back(static_cast<std::uint32_t>(number(bytes, 20 + offset)));
+      };
+      if (format == 0x34544252 || format == 0x32544252) readLeaf(rootPage);
+      else if (format == 0x33544252) {
+        require(used >= 16, "branch without children");
+        for (std::size_t offset = 8; offset < used; offset += 4) {
+          const auto id = static_cast<std::uint32_t>(number(rootPage, 20 + offset));
+          require(directory.contains(id) && directory.at(id).type == 3 && directory.at(id).owner == name &&
+                  reachable.insert(id).second, "invalid index child");
+          const auto child = page(id);
+          require(number(child, 20) == 0x31465042 && number(child, 24) == root &&
+                  number(child, 12) >= 8 + 96 * 4, "leaf header");
+          readLeaf(child);
+        }
+      } else require(used == 8 && format == 0x31544252, "table root encoding");
       recordId = static_cast<std::uint32_t>(number(rootPage, 24));
     }
     while (recordId) {
@@ -265,14 +288,20 @@ inline Snapshot inspect(const std::filesystem::path& database) {
               number(record, 12) == 24 + keyLength + valueLength && flags <= 1, "record header/length/flags");
       const auto key = text(payload, 24, static_cast<std::size_t>(keyLength));
       if (flags == 0) {
+        live.emplace(key, recordId);
         const auto value = payload.subspan(24 + static_cast<std::size_t>(keyLength), static_cast<std::size_t>(valueLength));
         require(result.tables.at(name).emplace(key, Bytes(value.begin(), value.end())).second, "duplicate live record key");
       }
       recordId = static_cast<std::uint32_t>(number(payload, 4));
     }
+    if (used && format != 0x31544252) {
+      require(indexed.size() == live.size(), "wrong index cardinality");
+      std::size_t position = 0;
+      for (const auto& row : live) require(indexed[position++] == row.second, "incorrect indexed record");
+    }
   }
   for (const auto& [id, entry] : directory) {
-    if (entry.status == 2 && (entry.type == 2 || entry.type == 5))
+    if (entry.status == 2 && (entry.type == 2 || entry.type == 3 || entry.type == 5))
       require(reachable.contains(id) && result.tables.contains(entry.owner), "unreachable allocated table/record page");
   }
   return result;

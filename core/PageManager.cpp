@@ -1,3 +1,4 @@
+#include <unordered_map>
 #include "core/PageManager.hpp"
 #include "storage/StorageLimits.hpp"
 
@@ -188,6 +189,79 @@ void PageManager::mutateOwnedPages(const std::string& owner, const std::function
     }
     for (const auto id : ids) dirtyPages_.insert(id);
     for (const auto id : m.frees) dirtyPages_.erase(id);
+  } catch (...) {
+    fileManager_.markFailed();
+    throw;
+  }
+}
+
+void PageManager::commitRecords(const std::string& owner, const Prepare& prepare) {
+  commitGroup({{owner, prepare}});
+}
+
+void PageManager::commitGroup(const Group& group) {
+  std::lock_guard lock(mutex_);
+  auto operation = fileManager_.operation();
+  const auto before = fileManager_.header();
+  auto count = before.totalPages;
+  std::vector<Page> writes;
+  std::vector<PageId> allocated, freed;
+  std::vector<PageDirectoryEntry> entries;
+  try {
+    std::unordered_map<PageId, std::string> owners;
+    for (const auto& [owner, prepare] : group) {
+      const auto w = writes.size(), f = freed.size();
+      prepare([&] {
+        const auto id = freePageManager_.allocatePageDeferred();
+        allocated.push_back(id);
+        count = std::max(count, std::uint64_t{id} + 1);
+        return id;
+      }, writes, freed);
+      for (auto i = w; i < writes.size(); ++i)
+        owners.emplace(writes[i].header().pageId, owner);
+      for (auto i = f; i < freed.size(); ++i) owners.emplace(freed[i], owner);
+    }
+    if (owners.size() != writes.size() + freed.size())
+      throw std::logic_error("Duplicate mutation page");
+    freePageManager_.checkFreeListCapacity(freed.size());
+    const auto existing = [&](PageId id) {
+      const auto* entry = metadataManager_.pageDirectory().get(id);
+      if (!entry || entry->status != PageStatus::InUse || entry->ownerTable != owners.at(id))
+        throw std::runtime_error("Invalid record mutation owner");
+      return *entry;
+    };
+    for (const auto& page : writes) {
+      const auto id = page.header().pageId;
+      if (std::ranges::find(allocated, id) != allocated.end()) {
+        entries.push_back(makeDirectoryEntry(page, owners.at(id), PageStatus::InUse));
+      } else {
+        const auto info = existing(id);
+        if (info.pageType != page.header().pageType) throw std::runtime_error("Record page type changed");
+        entries.push_back(info);
+      }
+    }
+    for (const auto id : freed) {
+      const auto type = existing(id).pageType;
+      if (type != PageType::Overflow && type != PageType::Index)
+        throw std::runtime_error("Invalid record page release");
+      freePageManager_.freePageDeferred(id);
+      auto& page = writes.emplace_back();
+      page.header().pageId = id;
+      page.header().pageType = PageType::Free;
+      entries.push_back(makeDirectoryEntry(page, {}, PageStatus::Free));
+    }
+    // A tree split can reserve a node before a later heap allocation, yet
+    // emit the node last. Extend the file in page order: otherwise a sparse
+    // hole is mistaken for a stored before-image by the WAL coordinator.
+    const auto order = [&](const Page& page) {
+      const auto id = page.header().pageId;
+      return id < before.totalPages ? PageId{0} : id;
+    };
+    if (!std::ranges::is_sorted(writes, {}, order))
+      std::ranges::stable_sort(writes, {}, order);
+    metadataManager_.registerPages(std::move(entries), std::move(writes), before, count);
+    for (auto id : allocated) freePageManager_.completeDeferredAllocation(id);
+    for (auto id : freed) dirtyPages_.erase(id);
   } catch (...) {
     fileManager_.markFailed();
     throw;

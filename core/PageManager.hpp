@@ -30,6 +30,11 @@ public:
 
 private:
   friend class RecordManager;
+  using Reserve = std::function<PageId()>;
+  using Prepare = std::function<void(const Reserve&, std::vector<Page>&, std::vector<PageId>&)>;
+  using Group = std::vector<std::pair<std::string, Prepare>>;
+  void commitGroup(const Group& group);
+  void commitRecords(const std::string& owner, const Prepare& prepare);
   struct OwnedMutation {
     std::function<Page(PageId, PageType)> read;
     std::function<PageId(PageType)> allocate;

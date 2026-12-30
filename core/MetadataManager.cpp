@@ -64,7 +64,7 @@ bool MetadataManager::deleteTable(const std::string& name) {
   }
 
   const auto rootPageId = table->rootPageId();
-  const auto indexed = RecordManager::isIndexedRoot(fileManager_.readPage(rootPageId));
+  const auto indexed = RecordManager::ownsIndexPages(fileManager_.readPage(rootPageId));
   const auto directoryEntries = pageDirectory_.entries();
   const auto ownsDataPage = [&](const PageDirectoryEntry& entry) {
     return entry.ownerTable == name && entry.status == PageStatus::InUse &&
@@ -120,7 +120,7 @@ bool MetadataManager::renameTable(const std::string& currentName, const std::str
   // Validate allocation/length before modifying any catalog entry.
   auto validated = *existing;
   validated.rename(newName);
-  if (RecordManager::isIndexedRoot(fileManager_.readPage(existing->rootPageId()))) {
+  if (RecordManager::ownsIndexPages(fileManager_.readPage(existing->rootPageId()))) {
     const auto entries = pageDirectory_.entries();
     if (std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
           return entry.status == PageStatus::InUse && entry.pageType == PageType::Index &&
@@ -266,6 +266,18 @@ void MetadataManager::persistDirectory(std::vector<Page> pages, std::optional<Da
         throw std::invalid_argument("Storage mutation cannot overwrite a page directory continuation");
       }
     }
+    // Compare the logical page before assigning a new LSN. Never omit an
+    // initial image or a format upgrade, even when its payload is all zero.
+    const auto appendIfChanged = [&](Page page) {
+      const auto& header = page.header();
+      if (header.pageId < fileManager_.header().totalPages) {
+        const auto stored = fileManager_.readPage(header.pageId);
+        if (stored.header().pageId == header.pageId && stored.header().pageType == header.pageType &&
+            stored.header().version == header.version && stored.header().usedBytes == header.usedBytes &&
+            std::ranges::equal(stored.payload(), page.payload())) return;
+      }
+      pages.push_back(std::move(page));
+    };
     auto continuations = directoryContinuations_;
     if (continuations.empty() && pageDirectory_.size() <= PageDirectory::kSinglePageCapacity) {
       const auto payload = pageDirectory_.serialize();
@@ -275,7 +287,7 @@ void MetadataManager::persistDirectory(std::vector<Page> pages, std::optional<Da
       page.header().version = Page::kFormatVersionV2;
       std::copy_n(payload.begin(), page.payload().size(), page.payload().begin());
       page.header().usedBytes = static_cast<std::uint32_t>(page.payload().size());
-      pages.push_back(std::move(page));
+      appendIfChanged(std::move(page));
     } else {
       std::vector<PageId> chunkIds(continuations.begin(), continuations.end());
       std::sort(chunkIds.begin(), chunkIds.end());
@@ -304,16 +316,10 @@ void MetadataManager::persistDirectory(std::vector<Page> pages, std::optional<Da
         const auto count = std::min(remaining.size(), capacity);
         auto chunk = PageDirectory::serializeChunk(id, next, remaining.first(count));
         remaining = remaining.subspan(count);
-        if (id < currentHeader.totalPages) {
-          const auto existing = fileManager_.readPage(id);
-          if (existing.header().pageType == PageType::Metadata && existing.header().version == chunk.header().version &&
-              existing.header().usedBytes == chunk.header().usedBytes &&
-              std::ranges::equal(existing.payload(), chunk.payload())) continue;
-        }
-        pages.push_back(std::move(chunk));
+        appendIfChanged(std::move(chunk));
       }
     }
-    pages.push_back(freePageManager_.snapshotFreeListPage());
+    appendIfChanged(freePageManager_.snapshotFreeListPage());
     if (!mutationCoordinator_) throw std::logic_error("Read-only metadata manager");
     mutationCoordinator_->writePagesAtomically(std::move(pages), beforeHeader, resultingPageCount);
     directoryContinuations_.swap(continuations);

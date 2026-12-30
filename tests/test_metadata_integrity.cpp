@@ -66,6 +66,11 @@ void exerciseIndependentRejection(const std::filesystem::path& source, const std
     ++cases;
   };
   reject("page-crc", [&](auto& data, auto&) { data.at(pageOffset(firstRecord) + 200) ^= 1; });
+  reject("duplicate-index-reference", [&](auto& data, auto&) {
+    const auto first = stage8::independent::number(data, pageOffset(root) + 28);
+    setNumber(data, pageOffset(root) + 32, first);
+    fixPageCrc(data, root);
+  });
   reject("free-occupied", [&](auto& data, auto&) {
     setNumber(data, pageOffset(3) + 28, root); fixPageCrc(data, 3);
   });
@@ -106,7 +111,7 @@ void exerciseIndependentRejection(const std::filesystem::path& source, const std
     wal.at(12) ^= 1;
     setNumber(wal, 56, stage8::independent::crc(std::span<const std::uint8_t>(wal).first(56)));
   });
-  assert(cases == 12);
+  assert(cases == 13);
   assert(stage8::independent::read(source) == sourceData);
   assert(stage8::independent::read(walPath(source)) == sourceWal);
   assert(stage8::inspect(source) == valid);
@@ -182,6 +187,7 @@ void test_metadata_integrity() {
   {
     DatabaseRuntime db(source, true);
     root = db.createTable("keep").rootPageId();
+    assert(db.records().enableCompactIndex("keep"));
     (void)db.createTable("discard");
     db.records().put("keep", "binary", std::vector<Byte>{0, 255, 0});
     db.records().put("keep", "empty", std::vector<Byte>{});

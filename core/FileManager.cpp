@@ -280,6 +280,8 @@ void FileManager::writePage(const Page& page) {
   if (!fileStream_) {
     throw std::runtime_error("Failed to seek for page write");
   }
+  // Invalidate derived heap indexes even if this write only partially succeeds.
+  ++pageGeneration_;
   fileStream_.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
   if (!fileStream_) {
     throw std::runtime_error("Failed to write page");
@@ -346,6 +348,7 @@ void FileManager::restoreHeaderImage(
   std::lock_guard lock(mutex_);
   ensureOpen();
   if (readOnly_) throw std::logic_error("Cannot restore a read-only database header");
+  ++pageGeneration_;
   DatabaseHeader restored;
   restored.deserialize(image);
   const auto expectedChecksum = restored.checksum;

@@ -2,6 +2,7 @@
 #include "storage/IoFaultInjector.hpp"
 #include "storage/DatabaseWalPath.hpp"
 #include "tests/IndependentStorageInspector.hpp"
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <fstream>
@@ -36,12 +37,14 @@ std::size_t frameCount(const std::filesystem::path& database) {
 void perform(DatabaseRuntime& db, const std::string& action) {
   const std::vector<Byte> value{Byte{0}, Byte{255}, Byte{17}};
   if (action == "allocate") (void)db.createTable("newtable");
+  else if (action == "index-put") db.records().put("tree", "k00015", value);
+  else if (action == "index-erase") { if (!db.records().erase("tree", "k00002")) throw std::runtime_error("Missing indexed record"); }
+  else if (action == "merge") { if (!db.records().erase("keep", "k0")) throw std::runtime_error("Missing k0"); }
+  else if (action == "update") db.records().put("keep", "confirmed", value);
   else if (action == "reuse" || action == "directory") db.records().put("keep", "new", value);
   else if (action == "free") { if (!db.records().erase("victim", "b")) throw std::runtime_error("Missing victim"); }
   else if (action == "drop") { if (!db.dropTable("victim")) throw std::runtime_error("Missing victim table"); }
   else if (action == "rename") { if (!db.renameTable("victim", "renamed")) throw std::runtime_error("Missing renamed table"); }
-  else if (action == "index-put") db.records().put("tree", "k00015", value);
-  else if (action == "index-erase") { if (!db.records().erase("tree", "k00002")) throw std::runtime_error("Missing indexed record"); }
   else throw std::invalid_argument("Unknown metadata mutation");
 }
 int child(const char* executable, const std::filesystem::path& db, const std::string& action,
@@ -119,7 +122,21 @@ int runMetadataAtomicityChild(const char* path, const char* actionArg, const cha
       DatabaseRuntime db(path); return 4;
     }
     DatabaseRuntime db(path);
-    if (action == "verify") { (void)db.checkConsistency(); return 0; }
+    if (action == "verify") {
+      // Exercise the index built during open, before checkConsistency rebuilds it.
+      for (const auto& table : db.listTables()) {
+        const auto rows = db.records().scan(table);
+        for (const auto& [key, value] : rows)
+          assert(db.records().get(table, key) == value);
+        for (const auto* key : {"new", "b", "confirmed", "recycle"}) {
+          const auto present = std::any_of(rows.begin(), rows.end(),
+              [key](const auto& row) { return row.first == key; });
+          assert(db.records().get(table, key).has_value() == present);
+        }
+      }
+      (void)db.checkConsistency();
+      return 0;
+    }
     const auto delimiter = phase.find(':');
     if (delimiter == std::string::npos) return 5;
     IoFaultInjector::armCrash(static_cast<IoFaultPoint>(std::stoul(phase.substr(0, delimiter))),
@@ -153,35 +170,26 @@ void test_metadata_crash(const char* executable) {
     {IoFaultPoint::MutationBeginDurable,1,"BEGIN durable"},
     {IoFaultPoint::MutationImageDurable,1,"page image durable"},
     {IoFaultPoint::MutationPageWritten,1,"data page"},
-    {IoFaultPoint::MutationPageWritten,2,"second page"},
     {IoFaultPoint::MutationPagesDurable,1,"all pages durable"},
     {IoFaultPoint::MutationBeforeCommit,1,"before COMMIT"},
     {IoFaultPoint::MutationCommitted,1,"COMMIT durable"},
     {IoFaultPoint::WalPartialWrite,1,"partial BEGIN frame"},
     {IoFaultPoint::WalPartialWrite,2,"partial page-image frame"},
   };
-  for (const std::string action : {"allocate", "reuse", "free", "drop", "rename"}) {
+  for (const std::string action : {"allocate", "reuse", "update", "free", "drop", "rename"}) {
     const auto reference = root / ("reference-" + action) / "test.zdb";
     copyPair(source, reference);
     { DatabaseRuntime db(reference); perform(db, action); (void)db.checkConsistency(); }
     const auto after = stage8::inspect(reference);
     const auto commitOccurrence = frameCount(reference) - frameCount(source);
     std::vector<Phase> phases = common;
-    // All page batches end in directory + free-list; these boundaries exercise
-    // mixed physical data/catalog/free-list states before a durable COMMIT.
-    if (action == "drop") {
-      phases.push_back({IoFaultPoint::MutationPageWritten,5,"catalog written"});
-      phases.push_back({IoFaultPoint::MutationPageWritten,6,"directory written"});
-      phases.push_back({IoFaultPoint::MutationPageWritten,7,"free-list written"});
-    } else if (action == "rename") {
-      phases.push_back({IoFaultPoint::MutationPageWritten,3,"free-list written"});
-    } else if (action == "allocate") {
-      phases.push_back({IoFaultPoint::MutationPageWritten,3,"directory written"});
-      phases.push_back({IoFaultPoint::MutationPageWritten,4,"free-list written"});
-    } else {
-      phases.push_back({IoFaultPoint::MutationPageWritten,3,"directory written"});
-      phases.push_back({IoFaultPoint::MutationPageWritten,4,"free-list written"});
-    }
+    // Each seed mutation fits in the existing file. Only BEGIN, changed
+    // page images and COMMIT belong in its WAL suffix.
+    const std::size_t changed = action == "update" ? 1 : action == "rename" ? 2 :
+                                action == "drop" ? 7 : action == "free" ? 5 : 4;
+    assert(commitOccurrence == changed + 2);
+    for (std::size_t i = 2; i <= changed; ++i)
+      phases.push_back({IoFaultPoint::MutationPageWritten, i, "changed page"});
 #ifdef ZENTHRILDB_ENABLE_FAULT_INJECTION
     for (const auto& phase : phases) {
       const auto path = root / ("crash-" + std::to_string(crashes)) / "test.zdb";
@@ -196,7 +204,7 @@ void test_metadata_crash(const char* executable) {
       {IoFaultPoint::WalSync,1,"WAL sync"}, {IoFaultPoint::PageWrite,1,"data write"},
       {IoFaultPoint::PageSync,1,"data sync"}, {IoFaultPoint::NoSpace,1,"ENOSPC"},
       {IoFaultPoint::MutationPrepared,1,"RAM failure"},
-      {IoFaultPoint::MutationPageWritten,2,"second page failure"},
+      {IoFaultPoint::MutationPageWritten,changed,"last changed page failure"},
       {IoFaultPoint::MutationBeforeCommit,1,"precommit failure"},
       {IoFaultPoint::MutationCommitted,1,"postcommit failure"},
       {IoFaultPoint::WalWrite,commitOccurrence,"COMMIT write failure"},
@@ -234,6 +242,57 @@ void test_metadata_crash(const char* executable) {
     verifyRepeated(executable, reference, after);
 #endif
   }
+  // The 193rd key splits the inline index. Removing its smallest key
+  // merges the two leaves and frees both pages in the unlink transaction.
+  auto seed = root / "index.zdb";
+  {
+    DatabaseRuntime db(seed, true);
+    (void)db.createTable("keep");
+    assert(db.records().enableCompactIndex("keep"));
+    for (int i = 0; i < 192; ++i) db.records().put("keep", "k" + std::to_string(i), {});
+  }
+  for (const std::string action : {"reuse", "merge"}) {
+    const auto oldState = stage8::inspect(seed);
+    const auto ref = root / ("index-" + action) / "test.zdb";
+    copyPair(seed, ref);
+    { DatabaseRuntime db(ref); perform(db, action); }
+    const auto newState = stage8::inspect(ref);
+    if (action == "reuse") assert(newState.totalPages == oldState.totalPages + 3);
+    else assert(newState.freeIds.size() == oldState.freeIds.size() + 3);
+    verifyRepeated(executable, ref, newState);
+#ifdef ZENTHRILDB_ENABLE_FAULT_INJECTION
+    if (action == "reuse") {
+      IoFaultInjector::arm(IoFaultPoint::IndexLeafLoad);
+      DatabaseRuntime lazy(ref);
+      assert(IoFaultInjector::isArmed(IoFaultPoint::IndexLeafLoad));
+      bool failed = false;
+      try { (void)lazy.records().get("keep", "k0"); }
+      catch (const std::exception&) { failed = true; }
+      assert(failed);
+      IoFaultInjector::clear();
+      assert(lazy.records().get("keep", "k0").has_value());
+      IoFaultInjector::arm(IoFaultPoint::IndexLeafLoad);
+      assert(lazy.records().get("keep", "k0").has_value());
+      assert(IoFaultInjector::isArmed(IoFaultPoint::IndexLeafLoad));
+      failed = false;
+      try { (void)lazy.records().get("keep", "new"); }
+      catch (const std::exception&) { failed = true; }
+      assert(failed);
+      IoFaultInjector::clear();
+      assert(lazy.records().get("keep", "new").has_value());
+    }
+    for (const auto phase : {Phase{IoFaultPoint::MutationPageWritten, 2, "index write"},
+                             Phase{IoFaultPoint::MutationBeforeCommit, 1, "index before commit"},
+                             Phase{IoFaultPoint::MutationCommitted, 1, "index committed"}}) {
+      const auto path = root / ("index-crash-" + std::to_string(crashes)) / "test.zdb";
+      copyPair(seed, path);
+      assert(child(executable, path, action, encode(phase)) == 91);
+      verifyRepeated(executable, path, phase.point == IoFaultPoint::MutationCommitted ? newState : oldState);
+      ++crashes;
+    }
+#endif
+    seed = ref;
+  }
   // Growing the directory (92 entries -> chained format) also allocates a
   // metadata continuation; test header expansion and replay of that batch.
   const auto large = root / "large.zdb";
@@ -250,7 +309,7 @@ void test_metadata_crash(const char* executable) {
     {IoFaultPoint::MutationHeaderWritten,1,"expanded header"},
     {IoFaultPoint::MutationPageWritten,3,"directory root"},
     {IoFaultPoint::MutationPageWritten,4,"directory continuation"},
-    {IoFaultPoint::MutationPageWritten,5,"free-list"},
+    {IoFaultPoint::MutationBeforeCommit,1,"growth before COMMIT"},
     {IoFaultPoint::MutationCommitted,1,"growth COMMIT"}}) {
     const auto path = root / ("growth-" + std::to_string(crashes)) / "test.zdb"; copyPair(large, path);
     assert(child(executable, path, "directory", encode(phase)) == 91);

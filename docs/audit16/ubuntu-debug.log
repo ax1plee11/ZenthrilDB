@@ -1,0 +1,40 @@
+Test project <historical local build>
+Test project /audit/Debug
+      Start  1: ZenthrilDBWrite
+      Start  2: ZenthrilDBBatch
+ 1/12 Test  #2: ZenthrilDBBatch ..................   Passed    1.31 sec
+      Start  3: ZenthrilDBIndex
+ 2/12 Test  #3: ZenthrilDBIndex ..................   Passed    1.54 sec
+      Start  4: ZenthrilDBTests
+ 3/12 Test  #1: ZenthrilDBWrite ..................   Passed   13.45 sec
+      Start  5: ZenthrilDBSecurity
+ 4/12 Test  #5: ZenthrilDBSecurity ...............   Passed    6.74 sec
+      Start  6: ZenthrilDBCheckpoint
+ 5/12 Test  #6: ZenthrilDBCheckpoint .............   Passed   13.27 sec
+      Start  7: ZenthrilDBSnapshot
+ 6/12 Test  #4: ZenthrilDBTests ..................   Passed   31.21 sec
+      Start  8: ZenthrilDBReduction
+ 7/12 Test  #8: ZenthrilDBReduction ..............   Passed   21.75 sec
+      Start  9: ZenthrilDBInstallation
+ 8/12 Test  #7: ZenthrilDBSnapshot ...............   Passed   41.20 sec
+      Start 10: ZenthrilDBLifecycle
+ 9/12 Test #10: ZenthrilDBLifecycle ..............   Passed    2.36 sec
+      Start 11: ZenthrilDBHardening
+10/12 Test #11: ZenthrilDBHardening ..............   Passed    4.11 sec
+      Start 12: ZenthrilDBMetadata
+11/12 Test  #9: ZenthrilDBInstallation ...........   Passed   30.78 sec
+12/12 Test #12: ZenthrilDBMetadata ...............   Passed  182.17 sec
+
+100% tests passed, 0 tests failed out of 12
+
+Label Time Summary:
+checkpoint      =  13.27 sec*proc (1 test)
+hardening       =   4.11 sec*proc (1 test)
+installation    =  30.78 sec*proc (1 test)
+lifecycle       =   2.36 sec*proc (1 test)
+metadata        = 182.17 sec*proc (1 test)
+reduction       =  21.75 sec*proc (1 test)
+security        =  10.84 sec*proc (2 tests)
+snapshot        =  41.20 sec*proc (1 test)
+
+Total Test time (real) = 263.31 sec

@@ -77,6 +77,10 @@ HeapView heapView(const Page& record) {
 
 bool RecordManager::isIndexedRoot(const Page& root) {
   if (root.header().usedBytes < sizeof(std::uint32_t) || at<std::uint32_t>(root.payload(), 0) != kIndexedMagic) return false;
+  // Historical compact roots also used RBT2. A single inline entry
+  // references the heap head itself, never a separate index page.
+  if (root.header().usedBytes != kIndexedSize ||
+      at<PageId>(root.payload(), 8) == at<PageId>(root.payload(), 4)) return false;
   (void)indexRoot(root);
   return true;
 }
