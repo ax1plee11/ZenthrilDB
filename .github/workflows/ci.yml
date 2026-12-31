@@ -25,7 +25,14 @@ jobs:
       - name: Build
         run: cmake --build build-ci --config ${{ matrix.configuration }} --parallel 2
       - name: Test
-        run: ctest --test-dir build-ci -C ${{ matrix.configuration }} --output-on-failure --no-tests=error --timeout 300
+        run: ctest --test-dir build-ci -C ${{ matrix.configuration }} --output-on-failure --no-tests=error --timeout 300 --output-junit report.xml
+      - name: Review CTest results with Fortress
+        if: always()
+        run: python -B tools/fortress_ctest.py build-ci/report.xml
+      - name: Test offline diagnostic agents
+        run: |
+          python -B tools/test_stage91_agents.py
+          python -B tools/test_fortress_ctest.py
       - name: Install
         run: cmake --install build-ci --config ${{ matrix.configuration }} --prefix build-ci/install
       - name: Exercise installed CLI and verify an independent restore
